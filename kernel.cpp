@@ -84,18 +84,6 @@ static GDTEntry runtime_gdt[6];
 static GDTPointer runtime_gdt_pointer;
 static TSS32 tss;
 
-extern "C" void start_user_test();
-extern "C" void syscall_exit_to_kernel();
-
-volatile unsigned int saved_user_return_esp = 0;
-extern "C"
-{
-volatile unsigned int saved_kernel_regs = 0;
-}
-volatile unsigned char syscall_exit_pending = 0;
-volatile unsigned int syscall_demo_pid = 100;
-volatile bool user_test_returned = false;
-
 void set_gdt_entry(
     int index,
     unsigned int base,
@@ -2115,89 +2103,15 @@ void user_demo_print(const char* text)
     }
 }
 
-extern "C" void syscall_handler(
+extern "C" unsigned int dispatch_syscall(
+    unsigned int saved_esp
+);
+
+extern "C" unsigned int syscall_handler(
     unsigned int saved_esp
 )
 {
-    // Layout: GS FS ES DS EDI ESI EBP dummy ESP EBX EDX ECX EAX EIP CS EFLAGS ...
-    unsigned int* frame =
-        (unsigned int*)saved_esp;
-
-    unsigned int syscall_number = frame[11];
-
-    if (syscall_number == 1)
-    {
-        user_demo_put_char((char)(frame[8] & 0xFF));
-        frame[11] = 0;
-        return;
-    }
-
-    if (syscall_number == 2)
-    {
-        user_demo_print((const char*)frame[8]);
-        frame[11] = 0;
-        return;
-    }
-
-    if (syscall_number == 3)
-    {
-        frame[11] = syscall_demo_pid;
-        return;
-    }
-
-    if (syscall_number == 4)
-    {
-        syscall_exit_pending = 1;
-        frame[11] = 0;
-        return;
-    }
-
-    frame[11] = 0xFFFFFFFF;
-}
-
-extern "C" void user_test_finished()
-{
-    // We are back in Ring 0 on the syscall stack.
-    asm volatile(
-        "mov $0x10, %%ax\n"
-        "mov %%ax, %%ds\n"
-        "mov %%ax, %%es\n"
-        "mov %%ax, %%fs\n"
-        "mov %%ax, %%gs\n"
-        ::: "ax", "memory"
-    );
-
-    // Keep IRQ0 masked while the return trampoline restores the
-    // original shell stack. The shell loop will re-enable scheduling
-    // after run_command() has safely returned.
-    user_test_returned = true;
-
-    user_demo_print("\nReturned to kernel from Ring 3.\n");
-}
-
-void enter_user_mode(
-    unsigned int entry,
-    unsigned int user_stack
-)
-{
-    // Interrupts are disabled while constructing the ring transition.
-    asm volatile("cli");
-
-    // Ring 3 needs a user-accessible stack and code page. The first
-    // 16 MiB identity map is marked user-accessible for this early demo.
-    asm volatile(
-        "pushl $0x23\n"        // SS
-        "pushl %0\n"           // ESP
-        "pushl $0x202\n"       // EFLAGS
-        "pushl $0x1B\n"        // CS
-        "pushl %1\n"           // EIP
-        "iret\n"
-        :
-        : "r"(user_stack), "r"(entry)
-        : "memory"
-    );
-
-    __builtin_unreachable();
+    return dispatch_syscall(saved_esp);
 }
 
 extern "C" void user_program()
@@ -2278,35 +2192,29 @@ extern "C" void user_program()
         : "memory"
     );
 
-    // Exit via syscall 4. The syscall ISR switches back to the shell.
+    // Sleep through the scheduler, then exit the process. Both calls return
+    // only if this task is later selected again.
+    asm volatile(
+        "int $0x80"
+        :
+        : "a"(6), "b"(100)
+        : "memory"
+    );
+
+    const char* resumed = "Ring 3 task resumed.\n";
+    asm volatile(
+        "int $0x80"
+        :
+        : "a"(2), "b"(resumed)
+        : "memory"
+    );
+
+    // Syscall 4 marks this task DEAD and restores another task frame.
     asm volatile(
         "int $0x80"
         :
         : "a"(4)
         : "memory"
-    );
-
-    while (1)
-    {
-        asm volatile("hlt");
-    }
-}
-
-extern "C" void run_user_test()
-{
-    // Record the shell caller's return address location. start_user_test
-    // saves ESP at function entry, so syscall_exit_to_kernel can return
-    // directly to this command's caller without trying to restore a Ring 3 frame.
-    scheduler_enabled = false;
-    outb(0x21, 0xFD); // Disable IRQ0, keep keyboard IRQ1 enabled.
-
-    user_demo_x = 0;
-    user_demo_y = 20;
-    user_demo_print("\nEntering Ring 3...\n");
-
-    enter_user_mode(
-        (unsigned int)user_program,
-        0x0008F000
     );
 
     while (1)
@@ -2322,81 +2230,224 @@ extern "C" void run_user_test()
 #define MAX_TASKS 16
 #define TASK_STACK_SIZE 8192
 #define TASK_STACK_WORDS (TASK_STACK_SIZE / sizeof(unsigned int))
+#define TASK_PRIORITY_NORMAL 1
+#define TASK_PRIORITY_IDLE 0
+#define MAX_SLEEP_MS 2147483640U
 
 enum TaskState
 {
     TASK_UNUSED,
     TASK_READY,
     TASK_RUNNING,
+    TASK_SLEEPING,
     TASK_DEAD
+};
+
+enum TaskMode
+{
+    TASK_MODE_KERNEL,
+    TASK_MODE_USER
 };
 
 typedef void (*TaskFunction)();
 
+// Every field below participates in scheduling, accounting, stack setup, or
+// ps output. Address spaces are still shared: TaskMode is a privilege level,
+// not an isolation boundary.
 struct Task
 {
-    int pid;
+    unsigned int pid;
+    unsigned int ppid;
     const char* name;
     TaskState state;
-    TaskFunction function;
+    TaskMode mode;
+    unsigned int priority;
+    unsigned int cpu_ticks;
+    unsigned int runtime_ms;
     unsigned int runs;
-    unsigned int esp;
+    unsigned int saved_esp;
+    unsigned int kernel_stack_top;
+    unsigned int user_stack_top;
+    unsigned int sleep_until;
+    TaskFunction entry;
 };
 
 Task tasks[MAX_TASKS];
 
-// Separate kernel stack for every task.
-static unsigned int task_stacks[MAX_TASKS][TASK_STACK_WORDS];
+// Stacks are statically reserved in the shared, identity-mapped early kernel.
+static unsigned int kernel_stacks[MAX_TASKS][TASK_STACK_WORDS];
+static unsigned int user_stacks[MAX_TASKS][TASK_STACK_WORDS];
 
 int current_task = 0;
-int next_pid = 1;
-
-volatile unsigned int task1_counter = 0;
-volatile unsigned int task2_counter = 0;
-volatile unsigned int task3_counter = 0;
-
+unsigned int next_pid = 1;
 volatile bool scheduler_enabled = false;
+volatile unsigned int worker_counter = 0;
 
-// ------------------------------------------------------------
-// Test tasks
-// ------------------------------------------------------------
-
-void task_one()
+static inline unsigned int kernel_stack_top(int index)
 {
-    task1_counter++;
+    return (unsigned int)(kernel_stacks[index] + TASK_STACK_WORDS);
 }
 
-void task_two()
+static inline unsigned int user_stack_top(int index)
 {
-    task2_counter++;
+    return (unsigned int)(user_stacks[index] + TASK_STACK_WORDS);
 }
 
-void task_three()
+static void task_reset(int index)
 {
-    task3_counter++;
+    tasks[index].pid = 0;
+    tasks[index].ppid = 0;
+    tasks[index].name = 0;
+    tasks[index].state = TASK_UNUSED;
+    tasks[index].mode = TASK_MODE_KERNEL;
+    tasks[index].priority = TASK_PRIORITY_NORMAL;
+    tasks[index].cpu_ticks = 0;
+    tasks[index].runtime_ms = 0;
+    tasks[index].runs = 0;
+    tasks[index].saved_esp = 0;
+    tasks[index].kernel_stack_top = kernel_stack_top(index);
+    tasks[index].user_stack_top = 0;
+    tasks[index].sleep_until = 0;
+    tasks[index].entry = 0;
 }
 
-extern "C" void task1_entry()
+static bool task_is_valid(int index)
 {
-    while (1)
+    return index >= 0 && index < MAX_TASKS;
+}
+
+static unsigned int irq_save()
+{
+    unsigned int flags;
+    asm volatile("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static void irq_restore(unsigned int flags)
+{
+    if (flags & 0x200)
     {
-        task_one();
+        asm volatile("sti" : : : "memory");
     }
 }
 
-extern "C" void task2_entry()
+static bool task_deadline_reached(unsigned int deadline)
 {
-    while (1)
+    return (int)(timer_ticks - deadline) >= 0;
+}
+
+static void wake_sleeping_tasks()
+{
+    for (int i = 0; i < MAX_TASKS; i++)
     {
-        task_two();
+        if (tasks[i].state == TASK_SLEEPING &&
+            task_deadline_reached(tasks[i].sleep_until))
+        {
+            tasks[i].state = TASK_READY;
+            tasks[i].sleep_until = 0;
+        }
     }
 }
 
-extern "C" void task3_entry()
+// Select the highest-priority READY task. Equal priorities are chosen in
+// round-robin order starting after the interrupted task.
+static int find_next_task()
+{
+    int best = -1;
+    unsigned int best_priority = 0;
+
+    for (int step = 1; step <= MAX_TASKS; step++)
+    {
+        int index = (current_task + step) % MAX_TASKS;
+        if (tasks[index].state != TASK_READY)
+        {
+            continue;
+        }
+
+        if (best < 0 || tasks[index].priority > best_priority)
+        {
+            best = index;
+            best_priority = tasks[index].priority;
+        }
+    }
+
+    return best;
+}
+
+static unsigned int activate_next_task()
+{
+    int next = find_next_task();
+    if (next < 0)
+    {
+        // init_tasks always creates the idle task. This fallback protects the
+        // interrupt return path if task state is corrupted.
+        next = 1;
+    }
+
+    current_task = next;
+    tasks[current_task].state = TASK_RUNNING;
+    tasks[current_task].runs++;
+    tss.esp0 = tasks[current_task].kernel_stack_top;
+    return tasks[current_task].saved_esp;
+}
+
+// Save the complete ISR prefix supplied by assembly. The caller must already
+// be in an interrupt gate, so IF is clear throughout state transitions.
+static unsigned int schedule_from_current(
+    unsigned int saved_esp,
+    bool make_current_ready
+)
+{
+    if (!task_is_valid(current_task))
+    {
+        return saved_esp;
+    }
+
+    Task& current = tasks[current_task];
+    current.saved_esp = saved_esp;
+
+    if (make_current_ready && current.state == TASK_RUNNING)
+    {
+        current.state = TASK_READY;
+    }
+
+    return activate_next_task();
+}
+
+// ------------------------------------------------------------
+// Kernel task entries
+// ------------------------------------------------------------
+
+extern "C" void task_idle_entry()
 {
     while (1)
     {
-        task_three();
+        asm volatile("hlt");
+    }
+}
+
+extern "C" void task_worker_entry()
+{
+    while (1)
+    {
+        worker_counter++;
+    }
+}
+
+extern "C" void task_bootstrap()
+{
+    TaskFunction entry = tasks[current_task].entry;
+    if (entry != 0)
+    {
+        entry();
+    }
+
+    // A kernel entry that returns becomes DEAD through the same lifecycle
+    // path as a user exit. It cannot return into the synthetic frame.
+    asm volatile("int $0x80" : : "a"(4) : "memory");
+    while (1)
+    {
+        asm volatile("hlt");
     }
 }
 
@@ -2409,222 +2460,300 @@ extern "C" void task3_entry()
 // EIP, CS, EFLAGS
 // ------------------------------------------------------------
 
-unsigned int create_task_context(
-    unsigned int* stack,
-    unsigned int stack_size,
-    unsigned int entry
-)
+static unsigned int create_kernel_context(int index)
 {
-    // The real timer ISR stack, from low address to high address, is:
-    // GS, FS, ES, DS, EDI, ESI, EBP, ESP, EBX, EDX, ECX, EAX,
-    // EIP, CS, EFLAGS.
-    //
-    // Build the synthetic frame in exactly that memory order.
-    // The old implementation built it backwards and therefore returned
-    // an ESP pointing at EFLAGS instead of GS. That caused the first
-    // preemptive context switch to corrupt the return frame.
-
-    const unsigned int frame_words = 15;
-
-    unsigned int* frame =
-        stack + (stack_size / sizeof(unsigned int))
-        - frame_words;
-
+    // isr_timer/isr_syscall restore this exact 15-word prefix with POPs and
+    // IRETD. New kernel tasks begin in task_bootstrap on their own stack.
+    unsigned int* frame = kernel_stacks[index] + TASK_STACK_WORDS - 15;
     unsigned int* sp = frame;
-
-    *sp++ = 0x10;          // GS
-    *sp++ = 0x10;          // FS
-    *sp++ = 0x10;          // ES
-    *sp++ = 0x10;          // DS
-
-    *sp++ = 0;             // EDI
-    *sp++ = 0;             // ESI
-    *sp++ = 0;             // EBP
-    *sp++ = 0;             // ESP dummy (PUSHA slot)
-    *sp++ = 0;             // EBX
-    *sp++ = 0;             // EDX
-    *sp++ = 0;             // ECX
-    *sp++ = 0;             // EAX
-
-    *sp++ = entry;         // EIP
-    *sp++ = 0x08;          // CS
-    *sp++ = 0x202;         // EFLAGS: IF=1
-
+    *sp++ = 0x10; *sp++ = 0x10; *sp++ = 0x10; *sp++ = 0x10;
+    for (int i = 0; i < 8; i++) *sp++ = 0;
+    *sp++ = (unsigned int)task_bootstrap;
+    *sp++ = 0x08;
+    *sp++ = 0x202;
     return (unsigned int)frame;
+}
+
+static unsigned int create_user_context(int index, unsigned int entry)
+{
+    // Ring 3 frames append user ESP and SS after EFLAGS. IRETD consumes all
+    // 17 words and the TSS supplies this task's kernel_stack_top on entry.
+    unsigned int* frame = kernel_stacks[index] + TASK_STACK_WORDS - 17;
+    unsigned int* sp = frame;
+    *sp++ = 0x23; *sp++ = 0x23; *sp++ = 0x23; *sp++ = 0x23;
+    for (int i = 0; i < 8; i++) *sp++ = 0;
+    *sp++ = entry;
+    *sp++ = 0x1B;
+    *sp++ = 0x202;
+    *sp++ = user_stack_top(index);
+    *sp++ = 0x23;
+    return (unsigned int)frame;
+}
+
+static int find_task_slot()
+{
+    for (int i = 2; i < MAX_TASKS; i++)
+    {
+        if (tasks[i].state == TASK_UNUSED || tasks[i].state == TASK_DEAD)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static unsigned int allocate_pid()
+{
+    if (next_pid == 0)
+    {
+        return 0;
+    }
+    unsigned int pid = next_pid;
+    next_pid++;
+    return pid;
+}
+
+static unsigned int task_create_kernel(const char* name, TaskFunction entry)
+{
+    if (entry == 0)
+    {
+        return 0;
+    }
+
+    unsigned int flags = irq_save();
+    int slot = find_task_slot();
+    unsigned int pid = allocate_pid();
+    if (slot < 0 || pid == 0)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
+    task_reset(slot);
+    tasks[slot].pid = pid;
+    tasks[slot].ppid = tasks[current_task].pid;
+    tasks[slot].name = name;
+    tasks[slot].state = TASK_READY;
+    tasks[slot].mode = TASK_MODE_KERNEL;
+    tasks[slot].priority = TASK_PRIORITY_NORMAL;
+    tasks[slot].entry = entry;
+    tasks[slot].saved_esp = create_kernel_context(slot);
+    irq_restore(flags);
+    return pid;
+}
+
+static unsigned int task_create_user(const char* name, unsigned int entry)
+{
+    unsigned int flags = irq_save();
+    int slot = find_task_slot();
+    unsigned int pid = allocate_pid();
+    if (slot < 0 || pid == 0 || entry == 0)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
+    task_reset(slot);
+    tasks[slot].pid = pid;
+    tasks[slot].ppid = tasks[current_task].pid;
+    tasks[slot].name = name;
+    tasks[slot].state = TASK_READY;
+    tasks[slot].mode = TASK_MODE_USER;
+    tasks[slot].priority = TASK_PRIORITY_NORMAL;
+    tasks[slot].user_stack_top = user_stack_top(slot);
+    tasks[slot].entry = (TaskFunction)entry;
+    tasks[slot].saved_esp = create_user_context(slot, entry);
+    irq_restore(flags);
+    return pid;
 }
 
 void init_tasks()
 {
     for (int i = 0; i < MAX_TASKS; i++)
     {
-        tasks[i].pid = -1;
-        tasks[i].name = 0;
-        tasks[i].state = TASK_UNUSED;
-        tasks[i].function = 0;
-        tasks[i].runs = 0;
-        tasks[i].esp = 0;
+        task_reset(i);
     }
 
     current_task = 0;
     next_pid = 1;
-
-    task1_counter = 0;
-    task2_counter = 0;
-    task3_counter = 0;
+    worker_counter = 0;
 
     tasks[0].pid = 0;
+    tasks[0].ppid = 0;
     tasks[0].name = "kernel";
     tasks[0].state = TASK_RUNNING;
-    tasks[0].function = 0;
-    tasks[0].runs = 0;
-    tasks[0].esp = 0;
+    tasks[0].mode = TASK_MODE_KERNEL;
+    tasks[0].priority = TASK_PRIORITY_NORMAL;
+    tasks[0].kernel_stack_top = 0x90000;
+    tss.esp0 = tasks[0].kernel_stack_top;
 
-    tasks[1].pid = next_pid++;
-    tasks[1].name = "task1";
+    // PID 1 is a permanent low-priority idle task. It keeps a valid context
+    // available when PID 0 sleeps and every ordinary task is blocked or dead.
+    tasks[1].pid = allocate_pid();
+    tasks[1].ppid = 0;
+    tasks[1].name = "idle";
     tasks[1].state = TASK_READY;
-    tasks[1].function = task_one;
-    tasks[1].runs = 0;
-    tasks[1].esp = create_task_context(
-        task_stacks[1],
-        TASK_STACK_SIZE,
-        (unsigned int)task1_entry
-    );
+    tasks[1].mode = TASK_MODE_KERNEL;
+    tasks[1].priority = TASK_PRIORITY_IDLE;
+    tasks[1].entry = task_idle_entry;
+    tasks[1].saved_esp = create_kernel_context(1);
 
-    tasks[2].pid = next_pid++;
-    tasks[2].name = "task2";
-    tasks[2].state = TASK_READY;
-    tasks[2].function = task_two;
-    tasks[2].runs = 0;
-    tasks[2].esp = create_task_context(
-        task_stacks[2],
-        TASK_STACK_SIZE,
-        (unsigned int)task2_entry
-    );
-
-    tasks[3].pid = next_pid++;
-    tasks[3].name = "task3";
-    tasks[3].state = TASK_READY;
-    tasks[3].function = task_three;
-    tasks[3].runs = 0;
-    tasks[3].esp = create_task_context(
-        task_stacks[3],
-        TASK_STACK_SIZE,
-        (unsigned int)task3_entry
-    );
+    task_create_kernel("task1", task_worker_entry);
+    task_create_kernel("task2", task_worker_entry);
+    task_create_kernel("task3", task_worker_entry);
 }
 
-int find_next_task()
-{
-    for (int step = 1; step <= MAX_TASKS; step++)
-    {
-        int index =
-            (current_task + step) % MAX_TASKS;
-
-        if (tasks[index].state == TASK_READY)
-        {
-            return index;
-        }
-    }
-
-    return current_task;
-}
-
-// Called only from isr_timer. It returns the ESP belonging to
-// the task whose interrupt frame should be restored.
-extern "C" unsigned int timer_interrupt(
-    unsigned int saved_esp
-)
+// Called only from isr_timer. It saves the interrupted frame, performs tick
+// accounting and wakeups, then returns the frame selected for normal IRETD.
+extern "C" unsigned int timer_interrupt(unsigned int saved_esp)
 {
     timer_ticks++;
 
-    if (!scheduler_enabled)
+    if (!scheduler_enabled || !task_is_valid(current_task))
     {
         outb(0x20, 0x20);
         return saved_esp;
     }
 
-    tasks[current_task].esp = saved_esp;
-
-    int next = find_next_task();
-
-    if (next != current_task)
+    wake_sleeping_tasks();
+    if (tasks[current_task].state == TASK_RUNNING)
     {
-        if (tasks[current_task].state == TASK_RUNNING)
-        {
-            tasks[current_task].state = TASK_READY;
-        }
-
-        current_task = next;
-        tasks[current_task].state = TASK_RUNNING;
-        tasks[current_task].runs++;
+        tasks[current_task].cpu_ticks++;
+        tasks[current_task].runtime_ms += 10;
     }
 
+    unsigned int next_esp = schedule_from_current(saved_esp, true);
     outb(0x20, 0x20);
-
-    return tasks[current_task].esp;
+    return next_esp;
 }
 
-int task_create(
-    const char* name,
-    TaskFunction function
-)
+static bool task_kill(unsigned int pid)
 {
-    if (function == 0)
+    if (pid == 0 || pid == tasks[current_task].pid)
     {
-        return -1;
+        return false;
     }
 
-    asm volatile("cli");
-
-    for (int i = 1; i < MAX_TASKS; i++)
+    unsigned int flags = irq_save();
+    for (int i = 2; i < MAX_TASKS; i++)
     {
-        if (
-            tasks[i].state == TASK_UNUSED ||
-            tasks[i].state == TASK_DEAD
-        )
-        {
-            tasks[i].pid = next_pid++;
-            tasks[i].name = name;
-            tasks[i].state = TASK_READY;
-            tasks[i].function = function;
-            tasks[i].runs = 0;
-            tasks[i].esp = create_task_context(
-                task_stacks[i],
-                TASK_STACK_SIZE,
-                (unsigned int)function
-            );
-
-            asm volatile("sti");
-            return tasks[i].pid;
-        }
-    }
-
-    asm volatile("sti");
-    return -1;
-}
-
-bool task_kill(int pid)
-{
-    asm volatile("cli");
-
-    for (int i = 1; i < MAX_TASKS; i++)
-    {
-        if (
-            tasks[i].pid == pid &&
-            tasks[i].state != TASK_UNUSED &&
-            tasks[i].state != TASK_DEAD
-        )
+        if (tasks[i].pid == pid && tasks[i].state != TASK_UNUSED &&
+            tasks[i].state != TASK_DEAD)
         {
             tasks[i].state = TASK_DEAD;
-            tasks[i].function = 0;
-            tasks[i].esp = 0;
-            asm volatile("sti");
+            tasks[i].sleep_until = 0;
+            tasks[i].entry = 0;
+            tasks[i].saved_esp = 0;
+            irq_restore(flags);
             return true;
         }
     }
-
-    asm volatile("sti");
+    irq_restore(flags);
     return false;
+}
+
+static bool user_pointer_is_mapped(unsigned int address)
+{
+    return address >= 0x10000 && address < 0x01000000;
+}
+
+// INT 0x80 ABI: EAX=syscall number, EBX=first argument, EAX=result.
+// 1 putchar, 2 print (bounded C string), 3 getpid, 4 exit,
+// 5 yield, 6 sleep milliseconds. The returned value is the ISR frame to
+// restore, allowing lifecycle syscalls to switch without C++ stack tricks.
+extern "C" unsigned int dispatch_syscall(unsigned int saved_esp)
+{
+    unsigned int* frame = (unsigned int*)saved_esp;
+    unsigned int syscall_number = frame[11];
+
+    if (!task_is_valid(current_task))
+    {
+        frame[11] = 0xFFFFFFFF;
+        return saved_esp;
+    }
+
+    if (syscall_number == 1)
+    {
+        user_demo_put_char((char)(frame[8] & 0xFF));
+        frame[11] = 0;
+        return saved_esp;
+    }
+
+    if (syscall_number == 2)
+    {
+        if (!user_pointer_is_mapped(frame[8]))
+        {
+            frame[11] = 0xFFFFFFFF;
+        }
+        else
+        {
+            user_demo_print((const char*)frame[8]);
+            frame[11] = 0;
+        }
+        return saved_esp;
+    }
+
+    if (syscall_number == 3)
+    {
+        frame[11] = tasks[current_task].pid;
+        return saved_esp;
+    }
+
+    if (syscall_number == 4)
+    {
+        if (tasks[current_task].pid == 0)
+        {
+            frame[11] = 0xFFFFFFFF;
+            return saved_esp;
+        }
+        tasks[current_task].state = TASK_DEAD;
+        tasks[current_task].entry = 0;
+        tasks[current_task].saved_esp = 0;
+        return activate_next_task();
+    }
+
+    if (syscall_number == 5)
+    {
+        return schedule_from_current(saved_esp, true);
+    }
+
+    if (syscall_number == 6)
+    {
+        unsigned int milliseconds = frame[8];
+        if (milliseconds > MAX_SLEEP_MS)
+        {
+            frame[11] = 0xFFFFFFFF;
+            return saved_esp;
+        }
+
+        unsigned int sleep_ticks = (milliseconds + 9) / 10;
+        if (sleep_ticks == 0)
+        {
+            return schedule_from_current(saved_esp, true);
+        }
+
+        tasks[current_task].sleep_until = timer_ticks + sleep_ticks;
+        tasks[current_task].state = TASK_SLEEPING;
+        return schedule_from_current(saved_esp, false);
+    }
+
+    frame[11] = 0xFFFFFFFF;
+    return saved_esp;
+}
+
+static void task_yield()
+{
+    asm volatile("int $0x80" : : "a"(5) : "memory", "cc");
+}
+
+static void task_sleep(unsigned int milliseconds)
+{
+    asm volatile(
+        "int $0x80"
+        :
+        : "a"(6), "b"(milliseconds)
+        : "memory", "cc"
+    );
 }
 
 // ============================================================
@@ -2758,6 +2887,62 @@ bool string_starts_with(
     return true;
 }
 
+bool parse_decimal_argument(
+    const char* command,
+    const char* prefix,
+    unsigned int& value
+)
+{
+    int index = 0;
+    while (prefix[index] != '\0')
+    {
+        if (command[index] != prefix[index])
+        {
+            return false;
+        }
+        index++;
+    }
+
+    if (command[index] == '\0')
+    {
+        return false;
+    }
+
+    unsigned int result = 0;
+    while (command[index] != '\0')
+    {
+        char c = command[index++];
+        if (c < '0' || c > '9')
+        {
+            return false;
+        }
+
+        unsigned int digit = (unsigned int)(c - '0');
+        if (result > (0xFFFFFFFFU - digit) / 10)
+        {
+            return false;
+        }
+        result = result * 10 + digit;
+    }
+
+    value = result;
+    return true;
+}
+
+const char* task_state_name(TaskState state)
+{
+    if (state == TASK_READY) return "READY";
+    if (state == TASK_RUNNING) return "RUNNING";
+    if (state == TASK_SLEEPING) return "SLEEPING";
+    if (state == TASK_DEAD) return "DEAD";
+    return "UNUSED";
+}
+
+const char* task_mode_name(TaskMode mode)
+{
+    return mode == TASK_MODE_USER ? "USER" : "KERNEL";
+}
+
 // ============================================================
 // Commands
 // ============================================================
@@ -2880,6 +3065,15 @@ void run_command(
             COLOR_WHITE
         );
 
+        print(vga, cursor_x, cursor_y,
+              "  run    Create a kernel worker\n", COLOR_WHITE);
+        print(vga, cursor_x, cursor_y,
+              "  kill N Stop a task by PID\n", COLOR_WHITE);
+        print(vga, cursor_x, cursor_y,
+              "  sleep N Sleep this shell task in milliseconds\n", COLOR_WHITE);
+        print(vga, cursor_x, cursor_y,
+              "  yield  Voluntarily yield the CPU\n", COLOR_WHITE);
+
         print(
             vga,
             cursor_x,
@@ -2927,7 +3121,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS v2.3\n",
+            "\nMyOS v2.4\n",
             COLOR_CYAN
         );
 
@@ -2980,7 +3174,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS kernel v2.3\n",
+            "\nMyOS kernel v2.4\n",
             COLOR_CYAN
         );
 
@@ -3413,22 +3607,87 @@ void run_command(
         return;
     }
 
+    if (string_equal(command, "run"))
+    {
+        unsigned int pid = task_create_kernel("worker", task_worker_entry);
+        if (pid == 0)
+        {
+            print(vga, cursor_x, cursor_y,
+                  "\nNo task slot or PID available.\n", COLOR_RED);
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y, "\nStarted worker PID ", COLOR_GREEN);
+            print_number(vga, cursor_x, cursor_y, pid, COLOR_YELLOW);
+            print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+        }
+        return;
+    }
+
+    if (string_starts_with(command, "kill "))
+    {
+        unsigned int pid = 0;
+        if (!parse_decimal_argument(command, "kill ", pid))
+        {
+            print(vga, cursor_x, cursor_y,
+                  "\nUsage: kill <pid>\n", COLOR_RED);
+        }
+        else if (pid == 0)
+        {
+            print(vga, cursor_x, cursor_y,
+                  "\nPID 0 is the kernel shell and cannot be killed.\n", COLOR_RED);
+        }
+        else if (task_kill(pid))
+        {
+            print(vga, cursor_x, cursor_y, "\nKilled PID ", COLOR_GREEN);
+            print_number(vga, cursor_x, cursor_y, pid, COLOR_YELLOW);
+            print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y,
+                  "\nTask is missing, already dead, or currently running.\n",
+                  COLOR_RED);
+        }
+        return;
+    }
+
+    if (string_equal(command, "yield"))
+    {
+        task_yield();
+        print(vga, cursor_x, cursor_y, "\nYielded.\n", COLOR_GREEN);
+        return;
+    }
+
+    if (string_starts_with(command, "sleep "))
+    {
+        unsigned int milliseconds = 0;
+        if (!parse_decimal_argument(command, "sleep ", milliseconds) ||
+            milliseconds > MAX_SLEEP_MS)
+        {
+            print(vga, cursor_x, cursor_y,
+                  "\nUsage: sleep <milliseconds> (0..2147483640)\n", COLOR_RED);
+            return;
+        }
+
+        task_sleep(milliseconds);
+        print(vga, cursor_x, cursor_y, "\nSleep complete.\n", COLOR_GREEN);
+        return;
+    }
+
     if (string_equal(command, "ps"))
     {
         print(
             vga,
             cursor_x,
             cursor_y,
-            "\nPID   STATE   RUNS   NAME\n",
+            "\nPID PPID STATE    PRI TICKS RUNS MODE   NAME\n",
             COLOR_CYAN
         );
 
         for (int i = 0; i < MAX_TASKS; i++)
         {
-            if (
-                tasks[i].state == TASK_READY ||
-                tasks[i].state == TASK_RUNNING
-            )
+            if (tasks[i].state != TASK_UNUSED)
             {
                 print_number(
                     vga,
@@ -3442,33 +3701,12 @@ void run_command(
                     vga,
                     cursor_x,
                     cursor_y,
-                    "     ",
+                    "   ",
                     COLOR_WHITE
                 );
 
-                if (
-                    tasks[i].state ==
-                    TASK_RUNNING
-                )
-                {
-                    print(
-                        vga,
-                        cursor_x,
-                        cursor_y,
-                        "RUNNING",
-                        COLOR_GREEN
-                    );
-                }
-                else
-                {
-                    print(
-                        vga,
-                        cursor_x,
-                        cursor_y,
-                        "READY",
-                        COLOR_WHITE
-                    );
-                }
+                print_number(vga, cursor_x, cursor_y, tasks[i].ppid,
+                             COLOR_YELLOW);
 
                 print(
                     vga,
@@ -3478,13 +3716,8 @@ void run_command(
                     COLOR_WHITE
                 );
 
-                print_number(
-                    vga,
-                    cursor_x,
-                    cursor_y,
-                    tasks[i].runs,
-                    COLOR_YELLOW
-                );
+                print(vga, cursor_x, cursor_y, task_state_name(tasks[i].state),
+                      tasks[i].state == TASK_RUNNING ? COLOR_GREEN : COLOR_WHITE);
 
                 print(
                     vga,
@@ -3493,6 +3726,19 @@ void run_command(
                     "   ",
                     COLOR_WHITE
                 );
+
+                print_number(vga, cursor_x, cursor_y, tasks[i].priority,
+                             COLOR_YELLOW);
+                print(vga, cursor_x, cursor_y, "   ", COLOR_WHITE);
+                print_number(vga, cursor_x, cursor_y, tasks[i].cpu_ticks,
+                             COLOR_YELLOW);
+                print(vga, cursor_x, cursor_y, "   ", COLOR_WHITE);
+                print_number(vga, cursor_x, cursor_y, tasks[i].runs,
+                             COLOR_YELLOW);
+                print(vga, cursor_x, cursor_y, "   ", COLOR_WHITE);
+                print(vga, cursor_x, cursor_y, task_mode_name(tasks[i].mode),
+                      tasks[i].mode == TASK_MODE_USER ? COLOR_CYAN : COLOR_WHITE);
+                print(vga, cursor_x, cursor_y, "   ", COLOR_WHITE);
 
                 print(
                     vga,
@@ -3573,7 +3819,25 @@ void run_command(
 
     if (string_equal(command, "usertest"))
     {
-        start_user_test();
+        unsigned int pid = task_create_user(
+            "usertest",
+            (unsigned int)user_program
+        );
+
+        if (pid == 0)
+        {
+            print(vga, cursor_x, cursor_y,
+                  "\nUnable to create Ring 3 task.\n", COLOR_RED);
+        }
+        else
+        {
+            user_demo_x = 0;
+            user_demo_y = 20;
+            print(vga, cursor_x, cursor_y,
+                  "\nRing 3 task scheduled, PID ", COLOR_GREEN);
+            print_number(vga, cursor_x, cursor_y, pid, COLOR_YELLOW);
+            print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+        }
         return;
     }
 
@@ -4015,14 +4279,6 @@ extern "C" void _start()
                 cursor_y,
                 command
             );
-
-            if (user_test_returned)
-            {
-                user_test_returned = false;
-                scheduler_enabled = true;
-                outb(0x21, 0xF8);
-                asm volatile("sti");
-            }
 
             start_new_prompt();
             continue;
