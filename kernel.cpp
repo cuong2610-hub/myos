@@ -1,0 +1,4011 @@
+#define VGA_WIDTH 80
+#define VGA_HEIGHT 25
+
+#define COLOR_WHITE  0x0F
+#define COLOR_GREEN  0x0A
+#define COLOR_YELLOW 0x0E
+#define COLOR_RED    0x0C
+#define COLOR_CYAN   0x0B
+
+#define TERMINAL_SCROLLBACK_LINES 128
+#define COMMAND_HISTORY_SIZE 16
+
+// Terminal scrollback stores only lines that have left the 25-row VGA view.
+// The live screen is saved while the user is viewing older output.
+static volatile unsigned char* terminal_vga =
+    (volatile unsigned char*)0xB8000;
+
+static unsigned char terminal_scrollback[
+    TERMINAL_SCROLLBACK_LINES][VGA_WIDTH * 2
+];
+
+static int terminal_scrollback_count = 0;
+static int terminal_scrollback_head = 0;
+static int terminal_view_offset = 0;
+static unsigned char terminal_live_screen[VGA_WIDTH * VGA_HEIGHT * 2];
+static bool terminal_live_saved = false;
+
+extern "C" unsigned int __bss_start;
+extern "C" unsigned int __bss_end;
+
+
+// ============================================================
+// GDT + TSS (Ring 0 / Ring 3)
+// ============================================================
+
+struct GDTEntry
+{
+    unsigned short limit_low;
+    unsigned short base_low;
+    unsigned char base_mid;
+    unsigned char access;
+    unsigned char granularity;
+    unsigned char base_high;
+} __attribute__((packed));
+
+struct GDTPointer
+{
+    unsigned short limit;
+    unsigned int base;
+} __attribute__((packed));
+
+struct TSS32
+{
+    unsigned int prev_tss;
+    unsigned int esp0;
+    unsigned int ss0;
+    unsigned int esp1;
+    unsigned int ss1;
+    unsigned int esp2;
+    unsigned int ss2;
+    unsigned int cr3;
+    unsigned int eip;
+    unsigned int eflags;
+    unsigned int eax;
+    unsigned int ecx;
+    unsigned int edx;
+    unsigned int ebx;
+    unsigned int esp;
+    unsigned int ebp;
+    unsigned int esi;
+    unsigned int edi;
+    unsigned int es;
+    unsigned int cs;
+    unsigned int ss;
+    unsigned int ds;
+    unsigned int fs;
+    unsigned int gs;
+    unsigned int ldt;
+    unsigned short trap;
+    unsigned short iomap_base;
+} __attribute__((packed));
+
+static GDTEntry runtime_gdt[6];
+static GDTPointer runtime_gdt_pointer;
+static TSS32 tss;
+
+extern "C" void start_user_test();
+extern "C" void syscall_exit_to_kernel();
+
+volatile unsigned int saved_user_return_esp = 0;
+extern "C" volatile unsigned int saved_kernel_regs = 0;
+volatile unsigned char syscall_exit_pending = 0;
+volatile unsigned int syscall_demo_pid = 100;
+volatile bool user_test_returned = false;
+
+void set_gdt_entry(
+    int index,
+    unsigned int base,
+    unsigned int limit,
+    unsigned char access,
+    unsigned char granularity
+)
+{
+    runtime_gdt[index].base_low = base & 0xFFFF;
+    runtime_gdt[index].base_mid = (base >> 16) & 0xFF;
+    runtime_gdt[index].base_high = (base >> 24) & 0xFF;
+
+    runtime_gdt[index].limit_low = limit & 0xFFFF;
+    runtime_gdt[index].granularity =
+        ((limit >> 16) & 0x0F) |
+        (granularity & 0xF0);
+
+    runtime_gdt[index].access = access;
+}
+
+void init_gdt_tss()
+{
+    for (int i = 0; i < 6; i++)
+    {
+        runtime_gdt[i].limit_low = 0;
+        runtime_gdt[i].base_low = 0;
+        runtime_gdt[i].base_mid = 0;
+        runtime_gdt[i].access = 0;
+        runtime_gdt[i].granularity = 0;
+        runtime_gdt[i].base_high = 0;
+    }
+
+    // Ring 0 code/data.
+    set_gdt_entry(1, 0, 0xFFFFF, 0x9A, 0xC0);
+    set_gdt_entry(2, 0, 0xFFFFF, 0x92, 0xC0);
+
+    // Ring 3 code/data.
+    set_gdt_entry(3, 0, 0xFFFFF, 0xFA, 0xC0);
+    set_gdt_entry(4, 0, 0xFFFFF, 0xF2, 0xC0);
+
+    // 32-bit available TSS.
+    set_gdt_entry(
+        5,
+        (unsigned int)&tss,
+        sizeof(TSS32) - 1,
+        0x89,
+        0x00
+    );
+
+    for (unsigned int* p = (unsigned int*)&tss;
+         p < (unsigned int*)(&tss + 1);
+         p++)
+    {
+        *p = 0;
+    }
+
+    tss.ss0 = 0x10;
+    tss.esp0 = 0x98000;
+    tss.iomap_base = sizeof(TSS32);
+
+    runtime_gdt_pointer.limit = sizeof(runtime_gdt) - 1;
+    runtime_gdt_pointer.base = (unsigned int)&runtime_gdt;
+
+    asm volatile("lgdt %0" : : "m"(runtime_gdt_pointer));
+
+    // Reload data segments. CS keeps the same selector value (0x08).
+    asm volatile(
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        "mov %%ax, %%ss\n"
+        ::: "ax", "memory"
+    );
+
+    asm volatile("ltr %0" : : "r"((unsigned short)0x28));
+}
+
+static void clear_bss()
+{
+    unsigned int* start = &__bss_start;
+    unsigned int* end = &__bss_end;
+
+    while (start < end)
+    {
+        *start = 0;
+        start++;
+    }
+}
+
+// ============================================================
+// I/O
+// ============================================================
+
+static inline unsigned char inb(unsigned short port)
+{
+    unsigned char value;
+
+    asm volatile(
+        "inb %1, %0"
+        : "=a"(value)
+        : "Nd"(port)
+    );
+
+    return value;
+}
+
+static inline void outb(
+    unsigned short port,
+    unsigned char value
+)
+{
+    asm volatile(
+        "outb %0, %1"
+        :
+        : "a"(value), "Nd"(port)
+    );
+}
+
+static inline unsigned int read_cr0()
+{
+    unsigned int value;
+
+    asm volatile(
+        "mov %%cr0, %0"
+        : "=r"(value)
+    );
+
+    return value;
+}
+
+static inline unsigned int read_cr3()
+{
+    unsigned int value;
+
+    asm volatile(
+        "mov %%cr3, %0"
+        : "=r"(value)
+    );
+
+    return value;
+}
+
+static inline void write_cr3(
+    unsigned int value
+)
+{
+    asm volatile(
+        "mov %0, %%cr3"
+        :
+        : "r"(value)
+        : "memory"
+    );
+}
+
+static inline void invlpg(
+    unsigned int address
+)
+{
+    asm volatile(
+        "invlpg (%0)"
+        :
+        : "r"(address)
+        : "memory"
+    );
+}
+
+// ============================================================
+// VGA
+// ============================================================
+
+void terminal_save_live_screen()
+{
+    for (int i = 0; i < VGA_WIDTH * VGA_HEIGHT * 2; i++)
+    {
+        terminal_live_screen[i] = terminal_vga[i];
+    }
+
+    terminal_live_saved = true;
+}
+
+void terminal_restore_live_screen()
+{
+    if (!terminal_live_saved)
+    {
+        return;
+    }
+
+    for (int i = 0; i < VGA_WIDTH * VGA_HEIGHT * 2; i++)
+    {
+        terminal_vga[i] = terminal_live_screen[i];
+    }
+
+    terminal_live_saved = false;
+}
+
+void terminal_hide_cursor()
+{
+    outb(0x3D4, 0x0A);
+    outb(0x3D5, 0x20);
+}
+
+void terminal_show_cursor(int cursor_x, int cursor_y)
+{
+    unsigned short position =
+        (unsigned short)(cursor_y * VGA_WIDTH + cursor_x);
+
+    outb(0x3D4, 0x0A);
+    outb(0x3D5, 0x0F);
+    outb(0x3D4, 0x0B);
+    outb(0x3D5, 0x0F);
+
+    outb(0x3D4, 0x0F);
+    outb(0x3D5, position & 0xFF);
+    outb(0x3D4, 0x0E);
+    outb(0x3D5, (position >> 8) & 0xFF);
+}
+
+void terminal_save_scrollback_line()
+{
+    int source = 0;
+    int slot = terminal_scrollback_head;
+
+    for (int x = 0; x < VGA_WIDTH * 2; x++)
+    {
+        terminal_scrollback[slot][x] = terminal_vga[source + x];
+    }
+
+    terminal_scrollback_head =
+        (terminal_scrollback_head + 1) % TERMINAL_SCROLLBACK_LINES;
+
+    if (terminal_scrollback_count < TERMINAL_SCROLLBACK_LINES)
+    {
+        terminal_scrollback_count++;
+    }
+}
+
+unsigned char* terminal_history_line(int index)
+{
+    int first =
+        terminal_scrollback_head - terminal_scrollback_count;
+
+    while (first < 0)
+    {
+        first += TERMINAL_SCROLLBACK_LINES;
+    }
+
+    int slot =
+        (first + index) % TERMINAL_SCROLLBACK_LINES;
+
+    return terminal_scrollback[slot];
+}
+
+void terminal_render_scrolled_view()
+{
+    if (terminal_scrollback_count <= 0)
+    {
+        terminal_view_offset = 0;
+        return;
+    }
+
+    int total_lines =
+        terminal_scrollback_count + VGA_HEIGHT;
+
+    int end_line =
+        total_lines - terminal_view_offset;
+
+    int start_line =
+        end_line - VGA_HEIGHT;
+
+    if (start_line < 0)
+    {
+        start_line = 0;
+    }
+
+    for (int row = 0; row < VGA_HEIGHT; row++)
+    {
+        int full_line = start_line + row;
+
+        if (full_line < terminal_scrollback_count)
+        {
+            unsigned char* source =
+                terminal_history_line(full_line);
+
+            for (int x = 0; x < VGA_WIDTH * 2; x++)
+            {
+                terminal_vga[row * VGA_WIDTH * 2 + x] = source[x];
+            }
+        }
+        else
+        {
+            int live_row =
+                full_line - terminal_scrollback_count;
+
+            if (live_row < 0)
+            {
+                live_row = 0;
+            }
+
+            if (live_row >= VGA_HEIGHT)
+            {
+                live_row = VGA_HEIGHT - 1;
+            }
+
+            for (int x = 0; x < VGA_WIDTH * 2; x++)
+            {
+                terminal_vga[row * VGA_WIDTH * 2 + x] =
+                    terminal_live_screen[live_row * VGA_WIDTH * 2 + x];
+            }
+        }
+    }
+
+    terminal_hide_cursor();
+}
+
+void terminal_scroll_view(int lines)
+{
+    if (lines > 0)
+    {
+        if (terminal_scrollback_count <= 0)
+        {
+            return;
+        }
+
+        if (terminal_view_offset == 0)
+        {
+            terminal_save_live_screen();
+        }
+
+        terminal_view_offset += lines;
+
+        if (terminal_view_offset > terminal_scrollback_count)
+        {
+            terminal_view_offset = terminal_scrollback_count;
+        }
+
+        terminal_render_scrolled_view();
+        return;
+    }
+
+    if (lines < 0)
+    {
+        terminal_view_offset += lines;
+
+        if (terminal_view_offset <= 0)
+        {
+            terminal_view_offset = 0;
+            terminal_restore_live_screen();
+            return;
+        }
+
+        terminal_render_scrolled_view();
+    }
+}
+
+void clear_screen(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y
+)
+{
+    terminal_vga = vga;
+
+    terminal_scrollback_count = 0;
+    terminal_scrollback_head = 0;
+    terminal_view_offset = 0;
+    terminal_live_saved = false;
+
+    for (int i = 0; i < VGA_WIDTH * VGA_HEIGHT; i++)
+    {
+        vga[i * 2] = ' ';
+        vga[i * 2 + 1] = COLOR_WHITE;
+    }
+
+    cursor_x = 0;
+    cursor_y = 0;
+}
+
+void scroll(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y
+)
+{
+    if (cursor_y < VGA_HEIGHT)
+    {
+        return;
+    }
+
+    terminal_vga = vga;
+
+    // The top line is leaving the visible terminal, so keep it in scrollback.
+    terminal_save_scrollback_line();
+
+    for (int y = 0; y < VGA_HEIGHT - 1; y++)
+    {
+        for (int x = 0; x < VGA_WIDTH; x++)
+        {
+            int dst = (y * VGA_WIDTH + x) * 2;
+            int src = ((y + 1) * VGA_WIDTH + x) * 2;
+
+            vga[dst] = vga[src];
+            vga[dst + 1] = vga[src + 1];
+        }
+    }
+
+    for (int x = 0; x < VGA_WIDTH; x++)
+    {
+        int index =
+            ((VGA_HEIGHT - 1) * VGA_WIDTH + x) * 2;
+
+        vga[index] = ' ';
+        vga[index + 1] = COLOR_WHITE;
+    }
+
+    cursor_y = VGA_HEIGHT - 1;
+}
+
+void put_char(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    char c,
+    unsigned char color
+)
+{
+    terminal_vga = vga;
+
+    if (terminal_view_offset > 0)
+    {
+        terminal_view_offset = 0;
+        terminal_restore_live_screen();
+    }
+    if (c == '\n')
+    {
+        cursor_x = 0;
+        cursor_y++;
+
+        scroll(vga, cursor_x, cursor_y);
+        return;
+    }
+
+    if (c == '\b')
+    {
+        if (cursor_x > 0)
+        {
+            cursor_x--;
+        }
+        else if (cursor_y > 0)
+        {
+            cursor_y--;
+            cursor_x = VGA_WIDTH - 1;
+        }
+        else
+        {
+            return;
+        }
+
+        int index =
+            (cursor_y * VGA_WIDTH + cursor_x) * 2;
+
+        vga[index] = ' ';
+        vga[index + 1] = COLOR_WHITE;
+
+        return;
+    }
+
+    if (cursor_x >= VGA_WIDTH)
+    {
+        cursor_x = 0;
+        cursor_y++;
+        scroll(vga, cursor_x, cursor_y);
+    }
+
+    int index =
+        (cursor_y * VGA_WIDTH + cursor_x) * 2;
+
+    vga[index] = c;
+    vga[index + 1] = color;
+
+    cursor_x++;
+
+    if (cursor_x >= VGA_WIDTH)
+    {
+        cursor_x = 0;
+        cursor_y++;
+
+        scroll(vga, cursor_x, cursor_y);
+    }
+}
+
+void print(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    const char* text,
+    unsigned char color
+)
+{
+    for (int i = 0; text[i] != '\0'; i++)
+    {
+        put_char(
+            vga,
+            cursor_x,
+            cursor_y,
+            text[i],
+            color
+        );
+    }
+}
+
+// ============================================================
+// IDT
+// ============================================================
+
+struct IDTEntry
+{
+    unsigned short offset_low;
+    unsigned short selector;
+    unsigned char zero;
+    unsigned char type_attr;
+    unsigned short offset_high;
+} __attribute__((packed));
+
+struct IDTPointer
+{
+    unsigned short limit;
+    unsigned int base;
+} __attribute__((packed));
+
+IDTEntry idt[256];
+IDTPointer idt_pointer;
+
+extern "C" void isr_default();
+extern "C" void isr_timer();
+extern "C" void isr_keyboard();
+extern "C" void isr_mouse();
+extern "C" void isr_syscall();
+
+void set_idt_gate(
+    int number,
+    unsigned int handler,
+    unsigned short selector,
+    unsigned char flags
+)
+{
+    idt[number].offset_low =
+        handler & 0xFFFF;
+
+    idt[number].selector =
+        selector;
+
+    idt[number].zero = 0;
+
+    idt[number].type_attr =
+        flags;
+
+    idt[number].offset_high =
+        (handler >> 16) & 0xFFFF;
+}
+
+static inline void load_idt()
+{
+    asm volatile(
+        "lidt %0"
+        :
+        : "m"(idt_pointer)
+    );
+}
+
+// ============================================================
+// PIT
+// ============================================================
+
+volatile unsigned int timer_ticks = 0;
+
+#define PIT_FREQUENCY 1193182
+#define TIMER_FREQUENCY 100
+
+void init_pit()
+{
+    unsigned int divisor =
+        PIT_FREQUENCY / TIMER_FREQUENCY;
+
+    outb(0x43, 0x36);
+
+    outb(
+        0x40,
+        divisor & 0xFF
+    );
+
+    outb(
+        0x40,
+        (divisor >> 8) & 0xFF
+    );
+}
+
+// ============================================================
+// Keyboard
+// ============================================================
+
+#define KEYBOARD_BUFFER_SIZE 256
+
+#define KEY_NONE  0x00000000
+#define KEY_UP    0x00000100
+#define KEY_DOWN  0x00000101
+#define KEY_LEFT  0x00000102
+#define KEY_RIGHT 0x00000103
+#define KEY_WHEEL_UP 0x00000104
+#define KEY_WHEEL_DOWN 0x00000105
+
+volatile int keyboard_buffer[KEYBOARD_BUFFER_SIZE];
+volatile unsigned int keyboard_head = 0;
+volatile unsigned int keyboard_tail = 0;
+volatile bool shift_pressed = false;
+volatile bool extended_scancode = false;
+
+void keyboard_push(int key)
+{
+    unsigned int next =
+        (keyboard_head + 1)
+        % KEYBOARD_BUFFER_SIZE;
+
+    if (next == keyboard_tail)
+    {
+        return;
+    }
+
+    keyboard_buffer[keyboard_head] = key;
+    keyboard_head = next;
+}
+
+char scancode_to_ascii(
+    unsigned char scancode
+)
+{
+    static const char normal_table[] =
+    {
+        0, 27,
+
+        '1', '2', '3', '4', '5',
+        '6', '7', '8', '9', '0',
+
+        '-', '=', '\b', '\t',
+
+        'q', 'w', 'e', 'r', 't',
+        'y', 'u', 'i', 'o', 'p',
+
+        '[', ']', '\n',
+
+        0,
+
+        'a', 's', 'd', 'f', 'g',
+        'h', 'j', 'k', 'l',
+
+        ';', '\'', '`',
+
+        0,
+
+        '\\',
+
+        'z', 'x', 'c', 'v', 'b',
+        'n', 'm',
+
+        ',', '.', '/',
+
+        0,
+
+        '*',
+        0,
+        ' '
+    };
+
+    static const char shift_table[] =
+    {
+        0, 27,
+
+        '!', '@', '#', '$', '%',
+        '^', '&', '*', '(', ')',
+
+        '_', '+', '\b', '\t',
+
+        'Q', 'W', 'E', 'R', 'T',
+        'Y', 'U', 'I', 'O', 'P',
+
+        '{', '}', '\n',
+
+        0,
+
+        'A', 'S', 'D', 'F', 'G',
+        'H', 'J', 'K', 'L',
+
+        ':', '"', '~',
+
+        0,
+
+        '|',
+
+        'Z', 'X', 'C', 'V', 'B',
+        'N', 'M',
+
+        '<', '>', '?',
+
+        0,
+
+        '*',
+        0,
+        ' '
+    };
+
+    if (scancode >= sizeof(normal_table))
+    {
+        return 0;
+    }
+
+    if (shift_pressed)
+    {
+        return shift_table[scancode];
+    }
+
+    return normal_table[scancode];
+}
+
+// ============================================================
+// PIC
+// ============================================================
+
+void pic_remap()
+{
+    outb(0x20, 0x11);
+    outb(0xA0, 0x11);
+
+    outb(0x21, 0x20);
+    outb(0xA1, 0x28);
+
+    outb(0x21, 0x04);
+    outb(0xA1, 0x02);
+
+    outb(0x21, 0x01);
+    outb(0xA1, 0x01);
+
+    // Enable IRQ0, IRQ1 and the master cascade (IRQ2).
+    outb(0x21, 0xF8);
+
+    // Enable IRQ12 (PS/2 mouse) on the slave PIC.
+    outb(0xA1, 0xEF);
+}
+
+// ============================================================
+// Interrupt handler
+// ============================================================
+
+extern "C" void interrupt_handler()
+{
+    unsigned char scancode = inb(0x60);
+
+    if (scancode == 0xE0)
+    {
+        extended_scancode = true;
+        outb(0x20, 0x20);
+        return;
+    }
+
+    if (extended_scancode)
+    {
+        extended_scancode = false;
+
+        if (!(scancode & 0x80))
+        {
+            if (scancode == 0x48)
+            {
+                keyboard_push(KEY_UP);
+            }
+            else if (scancode == 0x50)
+            {
+                keyboard_push(KEY_DOWN);
+            }
+            else if (scancode == 0x4B)
+            {
+                keyboard_push(KEY_LEFT);
+            }
+            else if (scancode == 0x4D)
+            {
+                keyboard_push(KEY_RIGHT);
+            }
+        }
+
+        outb(0x20, 0x20);
+        return;
+    }
+
+    if (
+        scancode == 0x2A ||
+        scancode == 0x36
+    )
+    {
+        shift_pressed = true;
+    }
+    else if (
+        scancode == 0xAA ||
+        scancode == 0xB6
+    )
+    {
+        shift_pressed = false;
+    }
+    else if (!(scancode & 0x80))
+    {
+        char c = scancode_to_ascii(scancode);
+
+        if (c != 0)
+        {
+            keyboard_push((int)c);
+        }
+    }
+
+    outb(0x20, 0x20);
+}
+
+// ============================================================
+// PS/2 mouse + wheel
+// ============================================================
+
+volatile int mouse_x = VGA_WIDTH / 2;
+volatile int mouse_y = VGA_HEIGHT / 2;
+volatile int mouse_wheel = 0;
+volatile int mouse_wheel_delta = 0;
+volatile unsigned char mouse_buttons = 0;
+volatile bool mouse_present = false;
+volatile bool mouse_wheel_supported = false;
+
+static unsigned char mouse_packet[4];
+static unsigned int mouse_packet_index = 0;
+static unsigned int mouse_packet_size = 3;
+
+bool mouse_wait_input()
+{
+    for (unsigned int i = 0; i < 100000; i++)
+    {
+        if ((inb(0x64) & 2) == 0)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool mouse_wait_output()
+{
+    for (unsigned int i = 0; i < 100000; i++)
+    {
+        if (inb(0x64) & 1)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool mouse_write(unsigned char value)
+{
+    if (!mouse_wait_input())
+    {
+        return false;
+    }
+
+    outb(0x64, 0xD4);
+
+    if (!mouse_wait_input())
+    {
+        return false;
+    }
+
+    outb(0x60, value);
+
+    return true;
+}
+
+bool mouse_read(unsigned char& value)
+{
+    if (!mouse_wait_output())
+    {
+        return false;
+    }
+
+    value = inb(0x60);
+    return true;
+}
+
+bool mouse_command(unsigned char command, unsigned char& response)
+{
+    if (!mouse_write(command))
+    {
+        return false;
+    }
+
+    if (!mouse_read(response))
+    {
+        return false;
+    }
+
+    return response == 0xFA;
+}
+
+bool mouse_set_sample_rate(unsigned char rate)
+{
+    unsigned char ack = 0;
+
+    if (!mouse_write(0xF3))
+    {
+        return false;
+    }
+
+    if (!mouse_read(ack) || ack != 0xFA)
+    {
+        return false;
+    }
+
+    if (!mouse_write(rate))
+    {
+        return false;
+    }
+
+    if (!mouse_read(ack) || ack != 0xFA)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+void init_mouse()
+{
+    unsigned char response = 0;
+
+    // Enable auxiliary PS/2 device.
+    if (!mouse_wait_input())
+    {
+        return;
+    }
+
+    outb(0x64, 0xA8);
+
+    // Read controller command byte.
+    if (!mouse_wait_input())
+    {
+        return;
+    }
+
+    outb(0x64, 0x20);
+
+    if (!mouse_read(response))
+    {
+        return;
+    }
+
+    // Enable keyboard IRQ1 and mouse IRQ12.
+    // Keep i8042 translation enabled (bit 6) because the keyboard
+    // driver uses the standard translated Set-1 scancodes.
+    response |= 0x03;
+    response |= 0x40;
+
+    if (!mouse_wait_input())
+    {
+        return;
+    }
+
+    outb(0x64, 0x60);
+
+    if (!mouse_wait_input())
+    {
+        return;
+    }
+
+    outb(0x60, response);
+
+    // Drain any stale byte that may already be waiting in the
+    // controller output buffer before enabling mouse streaming.
+    for (int flush = 0; flush < 32; flush++)
+    {
+        if (!(inb(0x64) & 1))
+        {
+            break;
+        }
+        (void)inb(0x60);
+    }
+
+    // Reset mouse packet state.
+    mouse_packet_index = 0;
+    mouse_packet_size = 3;
+
+    // Set defaults.
+    unsigned char ack = 0;
+    if (!mouse_command(0xF6, ack))
+    {
+        return;
+    }
+
+    // IntelliMouse magic sequence: 200, 100, 80 -> wheel mode.
+    if (mouse_set_sample_rate(200) &&
+        mouse_set_sample_rate(100) &&
+        mouse_set_sample_rate(80))
+    {
+        // The IntelliMouse sample-rate sequence is the standard way to
+        // switch a PS/2 mouse into wheel mode.
+        if (mouse_command(0xF2, ack))
+        {
+            unsigned char device_id = 0;
+
+            if (mouse_read(device_id))
+            {
+                // QEMU and many compatible PS/2 mice use ID 3 for
+                // IntelliMouse wheel mode. Some controllers are less
+                // strict about the returned ID, so a successful mode
+                // switch is enough for our early kernel.
+                mouse_packet_size = 4;
+                mouse_wheel_supported = true;
+            }
+        }
+    }
+
+    // Enable streaming.
+    if (!mouse_command(0xF4, ack))
+    {
+        return;
+    }
+
+    mouse_x = VGA_WIDTH / 2;
+    mouse_y = VGA_HEIGHT / 2;
+    mouse_wheel = 0;
+    mouse_buttons = 0;
+    mouse_present = true;
+}
+
+extern "C" void mouse_interrupt_handler()
+{
+    if (!(inb(0x64) & 1))
+    {
+        outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+        return;
+    }
+
+    unsigned char data = inb(0x60);
+
+    if (mouse_packet_index == 0 && !(data & 0x08))
+    {
+        outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+        return;
+    }
+
+    mouse_packet[mouse_packet_index] = data;
+    mouse_packet_index++;
+
+    if (mouse_packet_index >= mouse_packet_size)
+    {
+        unsigned char flags = mouse_packet[0];
+
+        int dx = (int)mouse_packet[1];
+        int dy = (int)mouse_packet[2];
+
+        if (flags & 0x10)
+        {
+            dx -= 256;
+        }
+
+        if (flags & 0x20)
+        {
+            dy -= 256;
+        }
+
+        mouse_x += dx;
+        mouse_y -= dy;
+
+        if (mouse_x < 0)
+        {
+            mouse_x = 0;
+        }
+        if (mouse_x >= VGA_WIDTH)
+        {
+            mouse_x = VGA_WIDTH - 1;
+        }
+        if (mouse_y < 0)
+        {
+            mouse_y = 0;
+        }
+        if (mouse_y >= VGA_HEIGHT)
+        {
+            mouse_y = VGA_HEIGHT - 1;
+        }
+
+        mouse_buttons = flags & 0x07;
+
+        if (mouse_packet_size == 4)
+        {
+            int wheel = mouse_packet[3] & 0x0F;
+
+            if (wheel & 0x08)
+            {
+                wheel -= 16;
+            }
+
+            // Invert mouse wheel direction.
+            wheel = -wheel;
+
+            mouse_wheel += wheel;
+            mouse_wheel_delta += wheel;
+
+            // Keep wheel events in the mouse state. Do not inject
+            // them into the keyboard queue: doing so mixes two
+            // independent input streams and can corrupt line editing.
+        }
+
+        mouse_packet_index = 0;
+    }
+
+    // EOI slave then master.
+    outb(0xA0, 0x20);
+    outb(0x20, 0x20);
+}
+
+// ============================================================
+// IDT initialization
+// ============================================================
+
+void init_idt()
+{
+    for (int i = 0; i < 256; i++)
+    {
+        set_idt_gate(
+            i,
+            (unsigned int)isr_default,
+            0x08,
+            0x8E
+        );
+    }
+
+    // IRQ0
+    set_idt_gate(
+        32,
+        (unsigned int)isr_timer,
+        0x08,
+        0x8E
+    );
+
+    // IRQ1
+    set_idt_gate(
+        33,
+        (unsigned int)isr_keyboard,
+        0x08,
+        0x8E
+    );
+
+    // IRQ12 - PS/2 mouse
+    set_idt_gate(
+        44,
+        (unsigned int)isr_mouse,
+        0x08,
+        0x8E
+    );
+
+    // INT 0x80 - user syscall gate (DPL 3).
+    set_idt_gate(
+        0x80,
+        (unsigned int)isr_syscall,
+        0x08,
+        0xEE
+    );
+
+    idt_pointer.limit =
+        sizeof(idt) - 1;
+
+    idt_pointer.base =
+        (unsigned int)&idt;
+
+    load_idt();
+}
+
+// ============================================================
+// Keyboard get
+// ============================================================
+
+bool keyboard_available()
+{
+    return keyboard_head != keyboard_tail;
+}
+
+int keyboard_get()
+{
+    while (1)
+    {
+        if (keyboard_available())
+        {
+            asm volatile("cli");
+
+            int key =
+                keyboard_buffer[keyboard_tail];
+
+            keyboard_tail =
+                (keyboard_tail + 1)
+                % KEYBOARD_BUFFER_SIZE;
+
+            asm volatile("sti");
+
+            return key;
+        }
+
+        asm volatile("hlt");
+    }
+}
+
+// ============================================================
+// E820
+// ============================================================
+
+struct E820Entry
+{
+    unsigned int base_low;
+    unsigned int base_high;
+
+    unsigned int length_low;
+    unsigned int length_high;
+
+    unsigned int type;
+    unsigned int acpi;
+} __attribute__((packed));
+
+#define E820_COUNT_ADDRESS 0x0500
+#define E820_MAP_ADDRESS   0x0504
+
+// ============================================================
+// Physical Memory Manager
+// ============================================================
+
+#define PAGE_SIZE 4096
+
+#define MAX_MEMORY_PAGES 1048576
+#define BITMAP_SIZE 131072
+
+#define MEMORY_BITMAP_ADDRESS 0x00060000
+#define MEMORY_START          0x00200000
+
+unsigned char* memory_bitmap()
+{
+    return (unsigned char*)MEMORY_BITMAP_ADDRESS;
+}
+
+void bitmap_set(
+    unsigned int page
+)
+{
+    unsigned char* bitmap =
+        memory_bitmap();
+
+    bitmap[page / 8] |=
+        1 << (page % 8);
+}
+
+void bitmap_clear(
+    unsigned int page
+)
+{
+    unsigned char* bitmap =
+        memory_bitmap();
+
+    bitmap[page / 8] &=
+        ~(1 << (page % 8));
+}
+
+bool bitmap_test(
+    unsigned int page
+)
+{
+    unsigned char* bitmap =
+        memory_bitmap();
+
+    return (
+        bitmap[page / 8] &
+        (1 << (page % 8))
+    ) != 0;
+}
+
+unsigned int total_memory_pages = 0;
+unsigned int free_memory_pages = 0;
+
+void mark_memory_range_free(
+    unsigned int start,
+    unsigned int end
+)
+{
+    if (end <= MEMORY_START)
+    {
+        return;
+    }
+
+    if (start < MEMORY_START)
+    {
+        start = MEMORY_START;
+    }
+
+    unsigned int first_page =
+        (start + PAGE_SIZE - 1)
+        / PAGE_SIZE;
+
+    unsigned int last_page =
+        end / PAGE_SIZE;
+
+    if (first_page >= MAX_MEMORY_PAGES)
+    {
+        return;
+    }
+
+    if (last_page > MAX_MEMORY_PAGES)
+    {
+        last_page = MAX_MEMORY_PAGES;
+    }
+
+    for (
+        unsigned int page = first_page;
+        page < last_page;
+        page++
+    )
+    {
+        if (bitmap_test(page))
+        {
+            bitmap_clear(page);
+            free_memory_pages++;
+        }
+    }
+}
+
+void init_memory_manager()
+{
+    unsigned char* bitmap =
+        memory_bitmap();
+
+    for (int i = 0; i < BITMAP_SIZE; i++)
+    {
+        bitmap[i] = 0xFF;
+    }
+
+    total_memory_pages = 0;
+    free_memory_pages = 0;
+
+    unsigned short entry_count =
+        *(volatile unsigned short*)
+        E820_COUNT_ADDRESS;
+
+    E820Entry* entries =
+        (E820Entry*)E820_MAP_ADDRESS;
+
+    for (
+        unsigned int i = 0;
+        i < entry_count && i < 32;
+        i++
+    )
+    {
+        E820Entry* entry =
+            &entries[i];
+
+        if (entry->type != 1)
+        {
+            continue;
+        }
+
+        if (entry->base_high != 0)
+        {
+            continue;
+        }
+
+        unsigned int start =
+            entry->base_low;
+
+        unsigned int length =
+            entry->length_low;
+
+        unsigned int end;
+
+        if (
+            entry->length_high != 0 ||
+            start + length < start
+        )
+        {
+            end = 0xFFFFFFFF;
+        }
+        else
+        {
+            end = start + length;
+        }
+
+        if (end > MEMORY_START)
+        {
+            mark_memory_range_free(
+                start,
+                end
+            );
+        }
+    }
+
+    for (
+        unsigned int page =
+            MEMORY_START / PAGE_SIZE;
+
+        page < MAX_MEMORY_PAGES;
+
+        page++
+    )
+    {
+        if (!bitmap_test(page))
+        {
+            total_memory_pages++;
+        }
+    }
+}
+
+unsigned int alloc_page()
+{
+    for (
+        unsigned int page =
+            MEMORY_START / PAGE_SIZE;
+
+        page < MAX_MEMORY_PAGES;
+
+        page++
+    )
+    {
+        if (!bitmap_test(page))
+        {
+            bitmap_set(page);
+
+            if (free_memory_pages > 0)
+            {
+                free_memory_pages--;
+            }
+
+            return page * PAGE_SIZE;
+        }
+    }
+
+    return 0;
+}
+
+void free_page(
+    unsigned int address
+)
+{
+    if (address < MEMORY_START)
+    {
+        return;
+    }
+
+    if (
+        address % PAGE_SIZE != 0
+    )
+    {
+        return;
+    }
+
+    unsigned int page =
+        address / PAGE_SIZE;
+
+    if (page >= MAX_MEMORY_PAGES)
+    {
+        return;
+    }
+
+    if (bitmap_test(page))
+    {
+        bitmap_clear(page);
+        free_memory_pages++;
+    }
+}
+
+// ============================================================
+// Paging
+// ============================================================
+
+#define PAGE_DIRECTORY 0x00100000
+#define PAGE_TABLE_0   0x00101000
+#define HEAP_PAGE_TABLE 0x00105000
+
+#define HEAP_START 0x01000000
+
+volatile bool paging_enabled = false;
+
+void init_paging()
+{
+    volatile unsigned int* page_directory =
+        (volatile unsigned int*)PAGE_DIRECTORY;
+
+    volatile unsigned int* page_tables =
+        (volatile unsigned int*)PAGE_TABLE_0;
+
+    // Clear page directory
+    for (int i = 0; i < 1024; i++)
+    {
+        page_directory[i] = 0;
+    }
+
+    // Identity map 0-16 MB
+    for (int table = 0; table < 4; table++)
+    {
+        volatile unsigned int* current_table =
+            page_tables + table * 1024;
+
+        for (int page = 0; page < 1024; page++)
+        {
+            unsigned int address =
+                (table * 1024 + page)
+                * PAGE_SIZE;
+
+            current_table[page] =
+                address | 0x007;
+        }
+
+        page_directory[table] =
+            ((unsigned int)current_table)
+            | 0x007;
+    }
+
+    // Heap page table for 16-20 MB.
+    volatile unsigned int* heap_table =
+        (volatile unsigned int*)HEAP_PAGE_TABLE;
+
+    for (int i = 0; i < 1024; i++)
+    {
+        heap_table[i] = 0;
+    }
+
+    page_directory[4] =
+        HEAP_PAGE_TABLE | 0x007;
+
+    write_cr3(PAGE_DIRECTORY);
+
+    unsigned int cr0 =
+        read_cr0();
+
+    cr0 |= 0x80000000;
+
+    asm volatile(
+        "mov %0, %%cr0"
+        :
+        : "r"(cr0)
+        : "memory"
+    );
+
+    paging_enabled = true;
+}
+
+// ============================================================
+// Page map / unmap
+// ============================================================
+
+void page_map(
+    unsigned int virtual_address,
+    unsigned int physical_address
+)
+{
+    unsigned int directory_index =
+        virtual_address >> 22;
+
+    unsigned int table_index =
+        (virtual_address >> 12) & 0x3FF;
+
+    unsigned int* page_directory =
+        (unsigned int*)PAGE_DIRECTORY;
+
+    if (
+        !(page_directory[directory_index] & 1)
+    )
+    {
+        unsigned int new_table =
+            alloc_page();
+
+        if (new_table == 0)
+        {
+            return;
+        }
+
+        volatile unsigned int* table =
+            (volatile unsigned int*)new_table;
+
+        for (int i = 0; i < 1024; i++)
+        {
+            table[i] = 0;
+        }
+
+        page_directory[directory_index] =
+            new_table | 0x007;
+    }
+
+    unsigned int table_address =
+        page_directory[directory_index]
+        & 0xFFFFF000;
+
+    volatile unsigned int* page_table =
+        (volatile unsigned int*)table_address;
+
+    page_table[table_index] =
+        (physical_address & 0xFFFFF000)
+        | 0x007;
+
+    invlpg(virtual_address);
+}
+
+bool page_is_present(
+    unsigned int virtual_address
+)
+{
+    unsigned int directory_index =
+        virtual_address >> 22;
+
+    unsigned int table_index =
+        (virtual_address >> 12) & 0x3FF;
+
+    unsigned int* page_directory =
+        (unsigned int*)PAGE_DIRECTORY;
+
+    if (
+        !(page_directory[directory_index] & 1)
+    )
+    {
+        return false;
+    }
+
+    unsigned int table_address =
+        page_directory[directory_index]
+        & 0xFFFFF000;
+
+    volatile unsigned int* page_table =
+        (volatile unsigned int*)table_address;
+
+    return (
+        page_table[table_index] & 1
+    ) != 0;
+}
+
+unsigned int page_get_physical(
+    unsigned int virtual_address
+)
+{
+    unsigned int directory_index =
+        virtual_address >> 22;
+
+    unsigned int table_index =
+        (virtual_address >> 12) & 0x3FF;
+
+    unsigned int* page_directory =
+        (unsigned int*)PAGE_DIRECTORY;
+
+    if (
+        !(page_directory[directory_index] & 1)
+    )
+    {
+        return 0;
+    }
+
+    unsigned int table_address =
+        page_directory[directory_index]
+        & 0xFFFFF000;
+
+    volatile unsigned int* page_table =
+        (volatile unsigned int*)table_address;
+
+    if (!(page_table[table_index] & 1))
+    {
+        return 0;
+    }
+
+    return page_table[table_index]
+        & 0xFFFFF000;
+}
+
+void page_unmap(
+    unsigned int virtual_address
+)
+{
+    unsigned int directory_index =
+        virtual_address >> 22;
+
+    unsigned int table_index =
+        (virtual_address >> 12) & 0x3FF;
+
+    unsigned int* page_directory =
+        (unsigned int*)PAGE_DIRECTORY;
+
+    if (
+        !(page_directory[directory_index] & 1)
+    )
+    {
+        return;
+    }
+
+    unsigned int table_address =
+        page_directory[directory_index]
+        & 0xFFFFF000;
+
+    volatile unsigned int* page_table =
+        (volatile unsigned int*)table_address;
+
+    page_table[table_index] = 0;
+
+    invlpg(virtual_address);
+}
+
+// ============================================================
+// Kernel heap
+// ============================================================
+
+#define HEAP_MAX_BLOCKS 256
+
+struct HeapBlock
+{
+    unsigned int address;
+    unsigned int pages;
+    bool used;
+};
+
+HeapBlock heap_blocks[
+    HEAP_MAX_BLOCKS
+];
+
+unsigned int heap_next_address =
+    HEAP_START;
+
+void init_heap()
+{
+    for (int i = 0; i < HEAP_MAX_BLOCKS; i++)
+    {
+        heap_blocks[i].address = 0;
+        heap_blocks[i].pages = 0;
+        heap_blocks[i].used = false;
+    }
+
+    heap_next_address =
+        HEAP_START;
+}
+
+void* kmalloc(
+    unsigned int size
+)
+{
+    if (size == 0)
+    {
+        return 0;
+    }
+
+    unsigned int pages =
+        (size + PAGE_SIZE - 1)
+        / PAGE_SIZE;
+
+    int slot = -1;
+
+    for (int i = 0; i < HEAP_MAX_BLOCKS; i++)
+    {
+        if (!heap_blocks[i].used)
+        {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot == -1)
+    {
+        return 0;
+    }
+
+    unsigned int start =
+        heap_next_address;
+
+    unsigned int allocated_pages = 0;
+
+    for (
+        unsigned int i = 0;
+        i < pages;
+        i++
+    )
+    {
+        unsigned int physical =
+            alloc_page();
+
+        if (physical == 0)
+        {
+            for (
+                unsigned int j = 0;
+                j < allocated_pages;
+                j++
+            )
+            {
+                unsigned int virtual_address =
+                    start + j * PAGE_SIZE;
+
+                unsigned int old_physical =
+                    page_get_physical(
+                        virtual_address
+                    );
+
+                page_unmap(
+                    virtual_address
+                );
+
+                if (old_physical != 0)
+                {
+                    free_page(old_physical);
+                }
+            }
+
+            return 0;
+        }
+
+        page_map(
+            start + i * PAGE_SIZE,
+            physical
+        );
+
+        allocated_pages++;
+    }
+
+    heap_blocks[slot].address =
+        start;
+
+    heap_blocks[slot].pages =
+        pages;
+
+    heap_blocks[slot].used =
+        true;
+
+    heap_next_address +=
+        pages * PAGE_SIZE;
+
+    return (void*)start;
+}
+
+void kfree(
+    void* pointer
+)
+{
+    if (pointer == 0)
+    {
+        return;
+    }
+
+    unsigned int address =
+        (unsigned int)pointer;
+
+    for (int i = 0; i < HEAP_MAX_BLOCKS; i++)
+    {
+        if (
+            heap_blocks[i].used &&
+            heap_blocks[i].address == address
+        )
+        {
+            unsigned int start =
+                heap_blocks[i].address;
+
+            unsigned int pages =
+                heap_blocks[i].pages;
+
+            for (
+                unsigned int j = 0;
+                j < pages;
+                j++
+            )
+            {
+                unsigned int virtual_address =
+                    start + j * PAGE_SIZE;
+
+                unsigned int physical =
+                    page_get_physical(
+                        virtual_address
+                    );
+
+                page_unmap(
+                    virtual_address
+                );
+
+                if (physical != 0)
+                {
+                    free_page(physical);
+                }
+            }
+
+            heap_blocks[i].used = false;
+            heap_blocks[i].address = 0;
+            heap_blocks[i].pages = 0;
+
+            return;
+        }
+    }
+}
+
+
+// Scheduler state is defined later; these functions need the flag early.
+extern volatile bool scheduler_enabled;
+
+// ============================================================
+// System calls + first Ring 3 user program
+// ============================================================
+
+static volatile int user_demo_x = 0;
+static volatile int user_demo_y = 20;
+
+void user_demo_put_char(char c)
+{
+    volatile unsigned char* vga =
+        (volatile unsigned char*)0xB8000;
+
+    int x = user_demo_x;
+    int y = user_demo_y;
+
+    if (c == '\n')
+    {
+        x = 0;
+        y++;
+    }
+    else
+    {
+        int index = (y * VGA_WIDTH + x) * 2;
+        vga[index] = c;
+        vga[index + 1] = COLOR_CYAN;
+        x++;
+
+        if (x >= VGA_WIDTH)
+        {
+            x = 0;
+            y++;
+        }
+    }
+
+    if (y >= VGA_HEIGHT)
+    {
+        y = VGA_HEIGHT - 1;
+    }
+
+    user_demo_x = x;
+    user_demo_y = y;
+}
+
+void user_demo_print(const char* text)
+{
+    if (text == 0)
+    {
+        return;
+    }
+
+    for (unsigned int i = 0; i < 256; i++)
+    {
+        char c = text[i];
+
+        if (c == '\0')
+        {
+            break;
+        }
+
+        user_demo_put_char(c);
+    }
+}
+
+extern "C" void syscall_handler(
+    unsigned int saved_esp
+)
+{
+    // Layout: GS FS ES DS EDI ESI EBP dummy ESP EBX EDX ECX EAX EIP CS EFLAGS ...
+    unsigned int* frame =
+        (unsigned int*)saved_esp;
+
+    unsigned int syscall_number = frame[11];
+
+    if (syscall_number == 1)
+    {
+        user_demo_put_char((char)(frame[8] & 0xFF));
+        frame[11] = 0;
+        return;
+    }
+
+    if (syscall_number == 2)
+    {
+        user_demo_print((const char*)frame[8]);
+        frame[11] = 0;
+        return;
+    }
+
+    if (syscall_number == 3)
+    {
+        frame[11] = syscall_demo_pid;
+        return;
+    }
+
+    if (syscall_number == 4)
+    {
+        syscall_exit_pending = 1;
+        frame[11] = 0;
+        return;
+    }
+
+    frame[11] = 0xFFFFFFFF;
+}
+
+extern "C" void user_test_finished()
+{
+    // We are back in Ring 0 on the syscall stack.
+    asm volatile(
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        ::: "ax", "memory"
+    );
+
+    // Keep IRQ0 masked while the return trampoline restores the
+    // original shell stack. The shell loop will re-enable scheduling
+    // after run_command() has safely returned.
+    user_test_returned = true;
+
+    user_demo_print("\nReturned to kernel from Ring 3.\n");
+}
+
+void enter_user_mode(
+    unsigned int entry,
+    unsigned int user_stack
+)
+{
+    // Interrupts are disabled while constructing the ring transition.
+    asm volatile("cli");
+
+    // Ring 3 needs a user-accessible stack and code page. The first
+    // 16 MiB identity map is marked user-accessible for this early demo.
+    asm volatile(
+        "pushl $0x23\n"        // SS
+        "pushl %0\n"           // ESP
+        "pushl $0x202\n"       // EFLAGS
+        "pushl $0x1B\n"        // CS
+        "pushl %1\n"           // EIP
+        "iret\n"
+        :
+        : "r"(user_stack), "r"(entry)
+        : "memory"
+    );
+
+    __builtin_unreachable();
+}
+
+extern "C" void user_program()
+{
+    const char* message =
+        "Hello from Ring 3 user mode!\n";
+
+    while (*message)
+    {
+        asm volatile(
+            "int $0x80"
+            :
+            : "a"(1), "b"(*message)
+            : "memory"
+        );
+
+        message++;
+    }
+
+    unsigned int pid = 0;
+
+    asm volatile(
+        "int $0x80"
+        : "=a"(pid)
+        : "a"(3)
+        : "memory"
+    );
+
+    // Print PID manually without relying on libc.
+    if (pid > 0)
+    {
+        char digits[12];
+        int n = 0;
+
+        digits[n++] = ' ';
+        digits[n++] = 'P';
+        digits[n++] = 'I';
+        digits[n++] = 'D';
+        digits[n++] = ':';
+        digits[n++] = ' ';
+
+        if (pid == 0)
+        {
+            digits[n++] = '0';
+        }
+        else
+        {
+            char temp[10];
+            int t = 0;
+
+            while (pid > 0)
+            {
+                temp[t++] = '0' + (pid % 10);
+                pid /= 10;
+            }
+
+            while (t > 0)
+            {
+                digits[n++] = temp[--t];
+            }
+        }
+
+        for (int i = 0; i < n; i++)
+        {
+            asm volatile(
+                "int $0x80"
+                :
+                : "a"(1), "b"(digits[i])
+                : "memory"
+            );
+        }
+    }
+
+    asm volatile(
+        "int $0x80"
+        :
+        : "a"(1), "b"('\n')
+        : "memory"
+    );
+
+    // Exit via syscall 4. The syscall ISR switches back to the shell.
+    asm volatile(
+        "int $0x80"
+        :
+        : "a"(4)
+        : "memory"
+    );
+
+    while (1)
+    {
+        asm volatile("hlt");
+    }
+}
+
+extern "C" void run_user_test()
+{
+    // Record the shell caller's return address location. start_user_test
+    // saves ESP at function entry, so syscall_exit_to_kernel can return
+    // directly to this command's caller without trying to restore a Ring 3 frame.
+    scheduler_enabled = false;
+    outb(0x21, 0xFD); // Disable IRQ0, keep keyboard IRQ1 enabled.
+
+    user_demo_x = 0;
+    user_demo_y = 20;
+    user_demo_print("\nEntering Ring 3...\n");
+
+    enter_user_mode(
+        (unsigned int)user_program,
+        0x0008F000
+    );
+
+    while (1)
+    {
+        asm volatile("hlt");
+    }
+}
+
+// ============================================================
+// Preemptive scheduler + context switching
+// ============================================================
+
+#define MAX_TASKS 16
+#define TASK_STACK_SIZE 8192
+#define TASK_STACK_WORDS (TASK_STACK_SIZE / sizeof(unsigned int))
+
+enum TaskState
+{
+    TASK_UNUSED,
+    TASK_READY,
+    TASK_RUNNING,
+    TASK_DEAD
+};
+
+typedef void (*TaskFunction)();
+
+struct Task
+{
+    int pid;
+    const char* name;
+    TaskState state;
+    TaskFunction function;
+    unsigned int runs;
+    unsigned int esp;
+};
+
+Task tasks[MAX_TASKS];
+
+// Separate kernel stack for every task.
+static unsigned int task_stacks[MAX_TASKS][TASK_STACK_WORDS];
+
+int current_task = 0;
+int next_pid = 1;
+
+volatile unsigned int task1_counter = 0;
+volatile unsigned int task2_counter = 0;
+volatile unsigned int task3_counter = 0;
+
+volatile bool scheduler_enabled = false;
+
+// ------------------------------------------------------------
+// Test tasks
+// ------------------------------------------------------------
+
+void task_one()
+{
+    task1_counter++;
+}
+
+void task_two()
+{
+    task2_counter++;
+}
+
+void task_three()
+{
+    task3_counter++;
+}
+
+extern "C" void task1_entry()
+{
+    while (1)
+    {
+        task_one();
+    }
+}
+
+extern "C" void task2_entry()
+{
+    while (1)
+    {
+        task_two();
+    }
+}
+
+extern "C" void task3_entry()
+{
+    while (1)
+    {
+        task_three();
+    }
+}
+
+// ------------------------------------------------------------
+// Build an artificial interrupt frame for a new task.
+//
+// isr_timer expects, from ESP upward:
+// GS, FS, ES, DS,
+// EDI, ESI, EBP, old ESP, EBX, EDX, ECX, EAX,
+// EIP, CS, EFLAGS
+// ------------------------------------------------------------
+
+unsigned int create_task_context(
+    unsigned int* stack,
+    unsigned int stack_size,
+    unsigned int entry
+)
+{
+    // The real timer ISR stack, from low address to high address, is:
+    // GS, FS, ES, DS, EDI, ESI, EBP, ESP, EBX, EDX, ECX, EAX,
+    // EIP, CS, EFLAGS.
+    //
+    // Build the synthetic frame in exactly that memory order.
+    // The old implementation built it backwards and therefore returned
+    // an ESP pointing at EFLAGS instead of GS. That caused the first
+    // preemptive context switch to corrupt the return frame.
+
+    const unsigned int frame_words = 15;
+
+    unsigned int* frame =
+        stack + (stack_size / sizeof(unsigned int))
+        - frame_words;
+
+    unsigned int* sp = frame;
+
+    *sp++ = 0x10;          // GS
+    *sp++ = 0x10;          // FS
+    *sp++ = 0x10;          // ES
+    *sp++ = 0x10;          // DS
+
+    *sp++ = 0;             // EDI
+    *sp++ = 0;             // ESI
+    *sp++ = 0;             // EBP
+    *sp++ = 0;             // ESP dummy (PUSHA slot)
+    *sp++ = 0;             // EBX
+    *sp++ = 0;             // EDX
+    *sp++ = 0;             // ECX
+    *sp++ = 0;             // EAX
+
+    *sp++ = entry;         // EIP
+    *sp++ = 0x08;          // CS
+    *sp++ = 0x202;         // EFLAGS: IF=1
+
+    return (unsigned int)frame;
+}
+
+void init_tasks()
+{
+    for (int i = 0; i < MAX_TASKS; i++)
+    {
+        tasks[i].pid = -1;
+        tasks[i].name = 0;
+        tasks[i].state = TASK_UNUSED;
+        tasks[i].function = 0;
+        tasks[i].runs = 0;
+        tasks[i].esp = 0;
+    }
+
+    current_task = 0;
+    next_pid = 1;
+
+    task1_counter = 0;
+    task2_counter = 0;
+    task3_counter = 0;
+
+    tasks[0].pid = 0;
+    tasks[0].name = "kernel";
+    tasks[0].state = TASK_RUNNING;
+    tasks[0].function = 0;
+    tasks[0].runs = 0;
+    tasks[0].esp = 0;
+
+    tasks[1].pid = next_pid++;
+    tasks[1].name = "task1";
+    tasks[1].state = TASK_READY;
+    tasks[1].function = task_one;
+    tasks[1].runs = 0;
+    tasks[1].esp = create_task_context(
+        task_stacks[1],
+        TASK_STACK_SIZE,
+        (unsigned int)task1_entry
+    );
+
+    tasks[2].pid = next_pid++;
+    tasks[2].name = "task2";
+    tasks[2].state = TASK_READY;
+    tasks[2].function = task_two;
+    tasks[2].runs = 0;
+    tasks[2].esp = create_task_context(
+        task_stacks[2],
+        TASK_STACK_SIZE,
+        (unsigned int)task2_entry
+    );
+
+    tasks[3].pid = next_pid++;
+    tasks[3].name = "task3";
+    tasks[3].state = TASK_READY;
+    tasks[3].function = task_three;
+    tasks[3].runs = 0;
+    tasks[3].esp = create_task_context(
+        task_stacks[3],
+        TASK_STACK_SIZE,
+        (unsigned int)task3_entry
+    );
+}
+
+int find_next_task()
+{
+    for (int step = 1; step <= MAX_TASKS; step++)
+    {
+        int index =
+            (current_task + step) % MAX_TASKS;
+
+        if (tasks[index].state == TASK_READY)
+        {
+            return index;
+        }
+    }
+
+    return current_task;
+}
+
+// Called only from isr_timer. It returns the ESP belonging to
+// the task whose interrupt frame should be restored.
+extern "C" unsigned int timer_interrupt(
+    unsigned int saved_esp
+)
+{
+    timer_ticks++;
+
+    if (!scheduler_enabled)
+    {
+        outb(0x20, 0x20);
+        return saved_esp;
+    }
+
+    tasks[current_task].esp = saved_esp;
+
+    int next = find_next_task();
+
+    if (next != current_task)
+    {
+        if (tasks[current_task].state == TASK_RUNNING)
+        {
+            tasks[current_task].state = TASK_READY;
+        }
+
+        current_task = next;
+        tasks[current_task].state = TASK_RUNNING;
+        tasks[current_task].runs++;
+    }
+
+    outb(0x20, 0x20);
+
+    return tasks[current_task].esp;
+}
+
+int task_create(
+    const char* name,
+    TaskFunction function
+)
+{
+    if (function == 0)
+    {
+        return -1;
+    }
+
+    asm volatile("cli");
+
+    for (int i = 1; i < MAX_TASKS; i++)
+    {
+        if (
+            tasks[i].state == TASK_UNUSED ||
+            tasks[i].state == TASK_DEAD
+        )
+        {
+            tasks[i].pid = next_pid++;
+            tasks[i].name = name;
+            tasks[i].state = TASK_READY;
+            tasks[i].function = function;
+            tasks[i].runs = 0;
+            tasks[i].esp = create_task_context(
+                task_stacks[i],
+                TASK_STACK_SIZE,
+                (unsigned int)function
+            );
+
+            asm volatile("sti");
+            return tasks[i].pid;
+        }
+    }
+
+    asm volatile("sti");
+    return -1;
+}
+
+bool task_kill(int pid)
+{
+    asm volatile("cli");
+
+    for (int i = 1; i < MAX_TASKS; i++)
+    {
+        if (
+            tasks[i].pid == pid &&
+            tasks[i].state != TASK_UNUSED &&
+            tasks[i].state != TASK_DEAD
+        )
+        {
+            tasks[i].state = TASK_DEAD;
+            tasks[i].function = 0;
+            tasks[i].esp = 0;
+            asm volatile("sti");
+            return true;
+        }
+    }
+
+    asm volatile("sti");
+    return false;
+}
+
+// ============================================================
+// Number / Hex
+// ============================================================
+
+void print_number(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    unsigned int number,
+    unsigned char color
+)
+{
+    if (number == 0)
+    {
+        put_char(
+            vga,
+            cursor_x,
+            cursor_y,
+            '0',
+            color
+        );
+
+        return;
+    }
+
+    char buffer[16];
+    int length = 0;
+
+    while (number > 0)
+    {
+        buffer[length] =
+            '0' + (number % 10);
+
+        number /= 10;
+        length++;
+    }
+
+    for (
+        int i = length - 1;
+        i >= 0;
+        i--
+    )
+    {
+        put_char(
+            vga,
+            cursor_x,
+            cursor_y,
+            buffer[i],
+            color
+        );
+    }
+}
+
+void print_hex(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    unsigned int value,
+    unsigned char color
+)
+{
+    static const char hex[] =
+        "0123456789ABCDEF";
+
+    print(
+        vga,
+        cursor_x,
+        cursor_y,
+        "0x",
+        color
+    );
+
+    for (int i = 7; i >= 0; i--)
+    {
+        put_char(
+            vga,
+            cursor_x,
+            cursor_y,
+            hex[(value >> (i * 4)) & 0xF],
+            color
+        );
+    }
+}
+
+// ============================================================
+// String
+// ============================================================
+
+bool string_equal(
+    const char* a,
+    const char* b
+)
+{
+    int i = 0;
+
+    while (
+        a[i] != '\0' &&
+        b[i] != '\0'
+    )
+    {
+        if (a[i] != b[i])
+        {
+            return false;
+        }
+
+        i++;
+    }
+
+    return a[i] == b[i];
+}
+
+bool string_starts_with(
+    const char* text,
+    const char* prefix
+)
+{
+    int i = 0;
+
+    while (prefix[i] != '\0')
+    {
+        if (text[i] != prefix[i])
+        {
+            return false;
+        }
+
+        i++;
+    }
+
+    return true;
+}
+
+// ============================================================
+// Commands
+// ============================================================
+
+void run_command(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    const char* command
+)
+{
+    if (string_equal(command, ""))
+    {
+        return;
+    }
+
+    if (string_equal(command, "help"))
+    {
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nAvailable commands:\n",
+            COLOR_YELLOW
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  help   Show commands\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  clear  Clear screen\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  cls    Alias of clear\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  about  OS information\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  ver    Kernel version\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  ticks  Timer ticks\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  mem    Memory information\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  alloc  Allocate one page\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  heap   Test kmalloc/kfree\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  paging Show paging state\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  map    Test page mapping\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  ps     Show tasks\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  mouse  Mouse position/buttons/wheel\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  usertest Run Ring 3 syscall demo\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  echo   Print text\n",
+            COLOR_WHITE
+        );
+
+        return;
+    }
+
+    if (
+        string_equal(command, "clear") ||
+        string_equal(command, "cls")
+    )
+    {
+        clear_screen(
+            vga,
+            cursor_x,
+            cursor_y
+        );
+
+        return;
+    }
+
+    if (string_equal(command, "about"))
+    {
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nMyOS v2.3\n",
+            COLOR_CYAN
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "C++ kernel in 32-bit Protected Mode.\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "IDT + IRQ0 + IRQ1 + IRQ12 enabled.\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "E820 + physical memory manager.\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "Paging + kernel heap enabled.\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "Preemptive scheduler + Ring 3 + PS/2 mouse ready.\n",
+            COLOR_WHITE
+        );
+
+        return;
+    }
+
+    if (string_equal(command, "ver"))
+    {
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nMyOS kernel v2.3\n",
+            COLOR_CYAN
+        );
+
+        return;
+    }
+
+    if (string_equal(command, "ticks"))
+    {
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nTimer ticks: ",
+            COLOR_CYAN
+        );
+
+        print_number(
+            vga,
+            cursor_x,
+            cursor_y,
+            timer_ticks,
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\n",
+            COLOR_WHITE
+        );
+
+        return;
+    }
+
+    if (string_equal(command, "mem"))
+    {
+        unsigned int total_mb =
+            (total_memory_pages * 4)
+            / 1024;
+
+        unsigned int used_pages =
+            total_memory_pages -
+            free_memory_pages;
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nMemory information\n",
+            COLOR_CYAN
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "Managed RAM : ",
+            COLOR_WHITE
+        );
+
+        print_number(
+            vga,
+            cursor_x,
+            cursor_y,
+            total_mb,
+            COLOR_YELLOW
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            " MB\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "Used pages  : ",
+            COLOR_WHITE
+        );
+
+        print_number(
+            vga,
+            cursor_x,
+            cursor_y,
+            used_pages,
+            COLOR_YELLOW
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "Free pages  : ",
+            COLOR_WHITE
+        );
+
+        print_number(
+            vga,
+            cursor_x,
+            cursor_y,
+            free_memory_pages,
+            COLOR_GREEN
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\n",
+            COLOR_WHITE
+        );
+
+        return;
+    }
+
+    if (string_equal(command, "alloc"))
+    {
+        unsigned int address =
+            alloc_page();
+
+        if (address == 0)
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "\nOut of memory.\n",
+                COLOR_RED
+            );
+
+            return;
+        }
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nAllocated page at ",
+            COLOR_GREEN
+        );
+
+        print_hex(
+            vga,
+            cursor_x,
+            cursor_y,
+            address,
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\n",
+            COLOR_WHITE
+        );
+
+        return;
+    }
+
+    if (string_equal(command, "heap"))
+    {
+        unsigned int before =
+            free_memory_pages;
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nTesting kmalloc(100)...\n",
+            COLOR_CYAN
+        );
+
+        void* block =
+            kmalloc(100);
+
+        if (block == 0)
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "kmalloc failed.\n",
+                COLOR_RED
+            );
+
+            return;
+        }
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "Address: ",
+            COLOR_GREEN
+        );
+
+        print_hex(
+            vga,
+            cursor_x,
+            cursor_y,
+            (unsigned int)block,
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\n",
+            COLOR_WHITE
+        );
+
+        if (free_memory_pages + 1 ==
+            before)
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "Allocation: OK\n",
+                COLOR_GREEN
+            );
+        }
+        else
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "Allocation: ERROR\n",
+                COLOR_RED
+            );
+        }
+
+        kfree(block);
+
+        if (free_memory_pages ==
+            before)
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "kfree: OK\n",
+                COLOR_GREEN
+            );
+        }
+        else
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "kfree: ERROR\n",
+                COLOR_RED
+            );
+        }
+
+        return;
+    }
+
+    if (string_equal(command, "paging"))
+    {
+        unsigned int cr0 =
+            read_cr0();
+
+        unsigned int cr3 =
+            read_cr3();
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nPaging state\n",
+            COLOR_CYAN
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "Enabled : ",
+            COLOR_WHITE
+        );
+
+        if (cr0 & 0x80000000)
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "YES\n",
+                COLOR_GREEN
+            );
+        }
+        else
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "NO\n",
+                COLOR_RED
+            );
+        }
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "CR3     : ",
+            COLOR_WHITE
+        );
+
+        print_hex(
+            vga,
+            cursor_x,
+            cursor_y,
+            cr3,
+            COLOR_YELLOW
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\n",
+            COLOR_WHITE
+        );
+
+        return;
+    }
+
+    if (string_equal(command, "map"))
+    {
+        unsigned int virtual_address =
+            0x40000000;
+
+        unsigned int physical =
+            alloc_page();
+
+        if (physical == 0)
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "\nNo free physical page.\n",
+                COLOR_RED
+            );
+
+            return;
+        }
+
+        page_map(
+            virtual_address,
+            physical
+        );
+
+        if (!page_is_present(
+                virtual_address))
+        {
+            free_page(physical);
+
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "\nMapping failed.\n",
+                COLOR_RED
+            );
+
+            return;
+        }
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nMapped virtual ",
+            COLOR_CYAN
+        );
+
+        print_hex(
+            vga,
+            cursor_x,
+            cursor_y,
+            virtual_address,
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            " -> physical ",
+            COLOR_CYAN
+        );
+
+        print_hex(
+            vga,
+            cursor_x,
+            cursor_y,
+            physical,
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\n",
+            COLOR_WHITE
+        );
+
+        return;
+    }
+
+    if (string_equal(command, "ps"))
+    {
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nPID   STATE   RUNS   NAME\n",
+            COLOR_CYAN
+        );
+
+        for (int i = 0; i < MAX_TASKS; i++)
+        {
+            if (
+                tasks[i].state == TASK_READY ||
+                tasks[i].state == TASK_RUNNING
+            )
+            {
+                print_number(
+                    vga,
+                    cursor_x,
+                    cursor_y,
+                    tasks[i].pid,
+                    COLOR_YELLOW
+                );
+
+                print(
+                    vga,
+                    cursor_x,
+                    cursor_y,
+                    "     ",
+                    COLOR_WHITE
+                );
+
+                if (
+                    tasks[i].state ==
+                    TASK_RUNNING
+                )
+                {
+                    print(
+                        vga,
+                        cursor_x,
+                        cursor_y,
+                        "RUNNING",
+                        COLOR_GREEN
+                    );
+                }
+                else
+                {
+                    print(
+                        vga,
+                        cursor_x,
+                        cursor_y,
+                        "READY",
+                        COLOR_WHITE
+                    );
+                }
+
+                print(
+                    vga,
+                    cursor_x,
+                    cursor_y,
+                    "   ",
+                    COLOR_WHITE
+                );
+
+                print_number(
+                    vga,
+                    cursor_x,
+                    cursor_y,
+                    tasks[i].runs,
+                    COLOR_YELLOW
+                );
+
+                print(
+                    vga,
+                    cursor_x,
+                    cursor_y,
+                    "   ",
+                    COLOR_WHITE
+                );
+
+                print(
+                    vga,
+                    cursor_x,
+                    cursor_y,
+                    tasks[i].name,
+                    COLOR_WHITE
+                );
+
+                print(
+                    vga,
+                    cursor_x,
+                    cursor_y,
+                    "\n",
+                    COLOR_WHITE
+                );
+            }
+        }
+
+        return;
+    }
+
+    if (string_equal(command, "mouse"))
+    {
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nMouse state\n",
+            COLOR_CYAN
+        );
+
+        print(vga, cursor_x, cursor_y, "Present : ", COLOR_WHITE);
+        if (mouse_present)
+        {
+            print(vga, cursor_x, cursor_y, "YES\n", COLOR_GREEN);
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y, "NO\n", COLOR_RED);
+        }
+
+        print(vga, cursor_x, cursor_y, "X       : ", COLOR_WHITE);
+        print_number(vga, cursor_x, cursor_y, mouse_x, COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+        print(vga, cursor_x, cursor_y, "Y       : ", COLOR_WHITE);
+        print_number(vga, cursor_x, cursor_y, mouse_y, COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+        print(vga, cursor_x, cursor_y, "Wheel mode: ", COLOR_WHITE);
+        if (mouse_wheel_supported)
+        {
+            print(vga, cursor_x, cursor_y, "YES\n", COLOR_GREEN);
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y, "NO\n", COLOR_RED);
+        }
+
+        print(vga, cursor_x, cursor_y, "Wheel   : ", COLOR_WHITE);
+        if (mouse_wheel < 0)
+        {
+            put_char(vga, cursor_x, cursor_y, '-', COLOR_YELLOW);
+            print_number(vga, cursor_x, cursor_y, (unsigned int)(-mouse_wheel), COLOR_YELLOW);
+        }
+        else
+        {
+            print_number(vga, cursor_x, cursor_y, (unsigned int)mouse_wheel, COLOR_YELLOW);
+        }
+        print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+        print(vga, cursor_x, cursor_y, "Buttons : ", COLOR_WHITE);
+        print_number(vga, cursor_x, cursor_y, mouse_buttons, COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+        return;
+    }
+
+    if (string_equal(command, "usertest"))
+    {
+        start_user_test();
+        return;
+    }
+
+    if (string_starts_with(
+        command,
+        "echo "
+    ))
+    {
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            command + 5,
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\n",
+            COLOR_WHITE
+        );
+
+        return;
+    }
+
+    print(
+        vga,
+        cursor_x,
+        cursor_y,
+        "\nUnknown command: ",
+        COLOR_RED
+    );
+
+    print(
+        vga,
+        cursor_x,
+        cursor_y,
+        command,
+        COLOR_RED
+    );
+
+    print(
+        vga,
+        cursor_x,
+        cursor_y,
+        "\nType 'help' for available commands.\n",
+        COLOR_WHITE
+    );
+}
+
+// ============================================================
+// Kernel entry
+// ============================================================
+
+extern "C" void _start()
+{
+    volatile unsigned char* vga =
+        (volatile unsigned char*)0xB8000;
+
+    int cursor_x = 0;
+    int cursor_y = 0;
+
+    asm volatile("cli");
+
+    clear_bss();
+
+    // Initialize software state explicitly.
+    // clear .bss for us, so do not depend on firmware RAM contents.
+    timer_ticks = 0;
+    keyboard_head = 0;
+    keyboard_tail = 0;
+    shift_pressed = false;
+    extended_scancode = false;
+    mouse_x = VGA_WIDTH / 2;
+    mouse_y = VGA_HEIGHT / 2;
+    mouse_wheel = 0;
+    mouse_wheel_delta = 0;
+    mouse_buttons = 0;
+    mouse_present = false;
+    mouse_wheel_supported = false;
+    paging_enabled = false;
+    scheduler_enabled = false;
+
+    clear_screen(vga, cursor_x, cursor_y);
+
+    print(
+        vga,
+        cursor_x,
+        cursor_y,
+        "============================================\n",
+        COLOR_GREEN
+    );
+    print(
+        vga,
+        cursor_x,
+        cursor_y,
+        "              MyOS v2.3\n",
+        COLOR_GREEN
+    );
+    print(
+        vga,
+        cursor_x,
+        cursor_y,
+        "============================================\n",
+        COLOR_GREEN
+    );
+
+    print(vga, cursor_x, cursor_y, "Boot: GDT/TSS...\n", COLOR_WHITE);
+    init_gdt_tss();
+
+    print(vga, cursor_x, cursor_y, "Boot: IDT...\n", COLOR_WHITE);
+    init_idt();
+
+    print(vga, cursor_x, cursor_y, "Boot: PIC...\n", COLOR_WHITE);
+    pic_remap();
+
+    print(vga, cursor_x, cursor_y, "Boot: PIT...\n", COLOR_WHITE);
+    init_pit();
+
+    print(vga, cursor_x, cursor_y, "Boot: mouse...\n", COLOR_WHITE);
+    init_mouse();
+
+    print(vga, cursor_x, cursor_y, "Boot: memory...\n", COLOR_WHITE);
+    init_memory_manager();
+
+    print(vga, cursor_x, cursor_y, "Boot: heap...\n", COLOR_WHITE);
+    init_heap();
+
+    print(vga, cursor_x, cursor_y, "Boot: paging...\n", COLOR_WHITE);
+    init_paging();
+
+    print(vga, cursor_x, cursor_y, "Boot: tasks...\n", COLOR_WHITE);
+    init_tasks();
+
+    print(vga, cursor_x, cursor_y, "\nKernel started successfully.\n", COLOR_GREEN);
+    print(vga, cursor_x, cursor_y, "IDT + IRQ0 + IRQ1 + IRQ12 enabled.\n", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, "PIT timer: 100 Hz.\n", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, "Physical memory manager enabled.\n", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, "Paging enabled.\n", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, "Kernel heap enabled.\n", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, "Preemptive scheduler + Ring 3 + mouse enabled.\n", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, "Type 'help' to see commands.\n\n", COLOR_WHITE);
+
+    char command[128];
+    char command_history[COMMAND_HISTORY_SIZE][128];
+    int command_length = 0;
+    int command_cursor = 0;
+    int history_count = 0;
+    int history_cursor = -1;
+    int line_start_x = 0;
+    int line_start_y = 0;
+
+    for (int h = 0; h < COMMAND_HISTORY_SIZE; h++)
+    {
+        for (int i = 0; i < 128; i++)
+        {
+            command_history[h][i] = 0;
+        }
+    }
+
+    for (int i = 0; i < 128; i++)
+    {
+        command[i] = 0;
+    }
+
+    print(vga, cursor_x, cursor_y, "> ", COLOR_YELLOW);
+    line_start_x = cursor_x;
+    line_start_y = cursor_y;
+
+    // Keep shell input on one VGA row so cursor editing remains simple.
+    const int max_command_length = 70;
+
+    auto move_hardware_cursor = [&]()
+    {
+        unsigned short position =
+            (unsigned short)(cursor_y * VGA_WIDTH + cursor_x);
+
+        outb(0x3D4, 0x0F);
+        outb(0x3D5, position & 0xFF);
+        outb(0x3D4, 0x0E);
+        outb(0x3D5, (position >> 8) & 0xFF);
+    };
+
+    auto redraw_command = [&]()
+    {
+        for (int i = 0; i < max_command_length; i++)
+        {
+            int index =
+                (line_start_y * VGA_WIDTH + line_start_x + i) * 2;
+
+            if (line_start_x + i < VGA_WIDTH)
+            {
+                if (i < command_length)
+                {
+                    vga[index] = command[i];
+                }
+                else
+                {
+                    vga[index] = ' ';
+                }
+                vga[index + 1] = COLOR_WHITE;
+            }
+        }
+
+        cursor_x = line_start_x + command_cursor;
+        cursor_y = line_start_y;
+        move_hardware_cursor();
+    };
+
+    auto start_new_prompt = [&]()
+    {
+        print(vga, cursor_x, cursor_y, "> ", COLOR_YELLOW);
+        line_start_x = cursor_x;
+        line_start_y = cursor_y;
+        command_length = 0;
+        command_cursor = 0;
+        history_cursor = -1;
+        for (int i = 0; i < 128; i++)
+        {
+            command[i] = 0;
+        }
+        move_hardware_cursor();
+    };
+
+    move_hardware_cursor();
+
+    scheduler_enabled = true;
+    asm volatile("sti");
+
+    while (1)
+    {
+        if (mouse_wheel_delta != 0)
+        {
+            asm volatile("cli");
+            int wheel = mouse_wheel_delta;
+            mouse_wheel_delta = 0;
+            asm volatile("sti");
+
+            if (wheel > 0)
+            {
+                for (int i = 0; i < wheel; i++)
+                {
+                    terminal_scroll_view(1);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < -wheel; i++)
+                {
+                    terminal_scroll_view(-1);
+                }
+            }
+
+            if (terminal_view_offset == 0)
+            {
+                move_hardware_cursor();
+            }
+
+            continue;
+        }
+
+        if (!keyboard_available())
+        {
+            asm volatile("hlt");
+            continue;
+        }
+
+        int key = keyboard_get();
+
+        if (terminal_view_offset > 0)
+        {
+            terminal_view_offset = 0;
+            terminal_restore_live_screen();
+        }
+
+        if (key == KEY_LEFT)
+        {
+            if (command_cursor > 0)
+            {
+                command_cursor--;
+                cursor_x--;
+                move_hardware_cursor();
+            }
+            continue;
+        }
+
+        if (key == KEY_RIGHT)
+        {
+            if (command_cursor < command_length)
+            {
+                command_cursor++;
+                cursor_x++;
+                move_hardware_cursor();
+            }
+            continue;
+        }
+
+        if (key == KEY_UP)
+        {
+            if (history_count > 0)
+            {
+                if (history_cursor < 0)
+                {
+                    history_cursor = history_count - 1;
+                }
+                else if (history_cursor > 0)
+                {
+                    history_cursor--;
+                }
+
+                int i = 0;
+                while (i < 127 && command_history[history_cursor][i] != 0)
+                {
+                    command[i] = command_history[history_cursor][i];
+                    i++;
+                }
+
+                command[i] = 0;
+                command_length = i;
+                command_cursor = command_length;
+                redraw_command();
+            }
+            continue;
+        }
+
+        if (key == KEY_DOWN)
+        {
+            if (history_cursor >= 0)
+            {
+                if (history_cursor < history_count - 1)
+                {
+                    history_cursor++;
+
+                    int i = 0;
+                    while (i < 127 && command_history[history_cursor][i] != 0)
+                    {
+                        command[i] = command_history[history_cursor][i];
+                        i++;
+                    }
+
+                    command[i] = 0;
+                    command_length = i;
+                    command_cursor = command_length;
+                    redraw_command();
+                }
+                else
+                {
+                    history_cursor = -1;
+
+                    for (int i = 0; i < 128; i++)
+                    {
+                        command[i] = 0;
+                    }
+
+                    command_length = 0;
+                    command_cursor = 0;
+                    redraw_command();
+                }
+            }
+            continue;
+        }
+
+        char c = (char)key;
+
+        if (c == '\n')
+        {
+            command[command_length] = '\0';
+
+            if (command_length > 0)
+            {
+                bool duplicate = false;
+
+                if (history_count > 0)
+                {
+                    duplicate = true;
+
+                    for (int i = 0; i < 128; i++)
+                    {
+                        if (command_history[history_count - 1][i] != command[i])
+                        {
+                            duplicate = false;
+                            break;
+                        }
+
+                        if (command[i] == 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                if (!duplicate)
+                {
+                    if (history_count < COMMAND_HISTORY_SIZE)
+                    {
+                        for (int i = 0; i < 128; i++)
+                        {
+                            command_history[history_count][i] = command[i];
+                        }
+
+                        history_count++;
+                    }
+                    else
+                    {
+                        for (int h = 1; h < COMMAND_HISTORY_SIZE; h++)
+                        {
+                            for (int i = 0; i < 128; i++)
+                            {
+                                command_history[h - 1][i] = command_history[h][i];
+                            }
+                        }
+
+                        for (int i = 0; i < 128; i++)
+                        {
+                            command_history[COMMAND_HISTORY_SIZE - 1][i] = command[i];
+                        }
+                    }
+                }
+
+                history_cursor = -1;
+            }
+
+            cursor_x = line_start_x + command_length;
+            cursor_y = line_start_y;
+
+            run_command(
+                vga,
+                cursor_x,
+                cursor_y,
+                command
+            );
+
+            if (user_test_returned)
+            {
+                user_test_returned = false;
+                scheduler_enabled = true;
+                outb(0x21, 0xF8);
+                asm volatile("sti");
+            }
+
+            start_new_prompt();
+            continue;
+        }
+
+        if (c == '\b')
+        {
+            if (command_cursor > 0)
+            {
+                history_cursor = -1;
+
+                for (int i = command_cursor - 1; i < command_length; i++)
+                {
+                    command[i] = command[i + 1];
+                }
+
+                command_length--;
+                command_cursor--;
+                redraw_command();
+            }
+
+            continue;
+        }
+
+        if (c != '\t' && c >= 32 && c <= 126)
+        {
+            history_cursor = -1;
+
+            if (command_length < max_command_length &&
+                command_length < 127)
+            {
+                for (int i = command_length; i > command_cursor; i--)
+                {
+                    command[i] = command[i - 1];
+                }
+
+                command[command_cursor] = c;
+                command_length++;
+                command_cursor++;
+
+                redraw_command();
+            }
+        }
+    }
+
+}
+
