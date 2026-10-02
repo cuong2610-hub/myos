@@ -77,6 +77,9 @@ kernel_loaded:
     mov di, E820_MAP
     xor ebx, ebx
     xor bp, bp
+    ; Default the optional extended attributes field to enabled for BIOSes
+    ; that return only the original 20-byte E820 record.
+    mov dword [es:di + 20], 1
 
 e820_loop:
     cmp bp, 32
@@ -91,8 +94,23 @@ e820_loop:
     cmp eax, 0x534D4150
     jne e820_done
 
+    ; Ignore an entry BIOS has explicitly marked invalid. If the BIOS only
+    ; returned 20 bytes, the initialized attributes field remains enabled.
+    cmp ecx, 24
+    jb .e820_entry_valid
+    test dword [es:di + 20], 1
+    jz .e820_skip_entry
+.e820_entry_valid:
     add di, 24
     inc bp
+    jmp .e820_continue
+
+.e820_skip_entry:
+    add di, 24
+.e820_continue:
+
+    ; Reset the optional field before the next BIOS call.
+    mov dword [es:di + 20], 1
 
     test ebx, ebx
     jnz e820_loop

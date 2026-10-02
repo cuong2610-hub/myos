@@ -88,7 +88,10 @@ extern "C" void start_user_test();
 extern "C" void syscall_exit_to_kernel();
 
 volatile unsigned int saved_user_return_esp = 0;
-extern "C" volatile unsigned int saved_kernel_regs = 0;
+extern "C"
+{
+volatile unsigned int saved_kernel_regs = 0;
+}
 volatile unsigned char syscall_exit_pending = 0;
 volatile unsigned int syscall_demo_pid = 100;
 volatile bool user_test_returned = false;
@@ -1427,6 +1430,48 @@ void mark_memory_range_free(
     }
 }
 
+void mark_memory_range_used(
+    unsigned int start,
+    unsigned int end
+)
+{
+    if (end <= MEMORY_START)
+    {
+        return;
+    }
+
+    if (start < MEMORY_START)
+    {
+        start = MEMORY_START;
+    }
+
+    if (start >= 0x100000000ULL)
+    {
+        return;
+    }
+
+    unsigned int first_page = start / PAGE_SIZE;
+    unsigned int last_page =
+        end / PAGE_SIZE + (end % PAGE_SIZE != 0);
+
+    if (last_page > MAX_MEMORY_PAGES)
+    {
+        last_page = MAX_MEMORY_PAGES;
+    }
+
+    for (unsigned int page = first_page; page < last_page; page++)
+    {
+        if (!bitmap_test(page))
+        {
+            bitmap_set(page);
+            if (free_memory_pages > 0)
+            {
+                free_memory_pages--;
+            }
+        }
+    }
+}
+
 void init_memory_manager()
 {
     unsigned char* bitmap =
@@ -1456,11 +1501,6 @@ void init_memory_manager()
         E820Entry* entry =
             &entries[i];
 
-        if (entry->type != 1)
-        {
-            continue;
-        }
-
         if (entry->base_high != 0)
         {
             continue;
@@ -1486,13 +1526,37 @@ void init_memory_manager()
             end = start + length;
         }
 
-        if (end > MEMORY_START)
+        if (end > MEMORY_START && entry->type == 1)
         {
             mark_memory_range_free(
                 start,
                 end
             );
         }
+    }
+
+    // Reserved E820 ranges take precedence over any overlapping usable range.
+    for (unsigned int i = 0; i < entry_count && i < 32; i++)
+    {
+        E820Entry* entry = &entries[i];
+        if (entry->type == 1 || entry->base_high != 0)
+        {
+            continue;
+        }
+
+        unsigned int start = entry->base_low;
+        unsigned int length = entry->length_low;
+        unsigned int end;
+        if (entry->length_high != 0 || start + length < start)
+        {
+            end = 0xFFFFFFFF;
+        }
+        else
+        {
+            end = start + length;
+        }
+
+        mark_memory_range_used(start, end);
     }
 
     for (
@@ -1526,10 +1590,7 @@ unsigned int alloc_page()
         {
             bitmap_set(page);
 
-            if (free_memory_pages > 0)
-            {
-                free_memory_pages--;
-            }
+            free_memory_pages--;
 
             return page * PAGE_SIZE;
         }
@@ -4008,4 +4069,3 @@ extern "C" void _start()
     }
 
 }
-
