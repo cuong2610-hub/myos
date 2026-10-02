@@ -623,6 +623,14 @@ extern "C" void isr_timer();
 extern "C" void isr_keyboard();
 extern "C" void isr_mouse();
 extern "C" void isr_syscall();
+extern "C" void isr_err_8();   // #DF
+extern "C" void isr_err_10();  // #TS
+extern "C" void isr_err_11();  // #NP
+extern "C" void isr_err_12();  // #SS
+extern "C" void isr_err_13();  // #GP
+extern "C" void isr_err_14();  // #PF
+extern "C" void isr_err_16();  // #MF
+extern "C" void isr_err_17();  // #AC
 
 void set_idt_gate(
     int number,
@@ -1208,6 +1216,62 @@ extern "C" void mouse_interrupt_handler()
     outb(0x20, 0x20);
 }
 
+// Forward declarations for exception handler
+void clear_screen(volatile unsigned char*, int&, int&);
+void print(volatile unsigned char*, int&, int&, const char*, unsigned char);
+void print_hex(volatile unsigned char*, int&, int&, unsigned int, unsigned char);
+void print_number(volatile unsigned char*, int&, int&, unsigned int, unsigned char);
+
+// ============================================================
+// Exception handler (for CPU exceptions with/without error code)
+// Stack frame at entry (after pusha + 4 segments):
+//   [esp] = GS, FS, ES, DS, EDI, ESI, EBP, old_ESP, EBX, EDX, ECX, EAX
+//   [esp+48] = vector, [esp+52] = error_code (0 for no-error-code exceptions)
+// ============================================================
+
+extern "C" void exception_handler(unsigned int vector, unsigned int error_code)
+{
+    volatile unsigned char* vga = (volatile unsigned char*)0xB8000;
+    int cursor_x = 0;
+    int cursor_y = 0;
+
+    // Print exception info
+    clear_screen(vga, cursor_x, cursor_y);
+
+    print(vga, cursor_x, cursor_y, "=== EXCEPTION ===\n", COLOR_RED);
+
+    print(vga, cursor_x, cursor_y, "Vector: ", COLOR_WHITE);
+    print_hex(vga, cursor_x, cursor_y, vector, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+    print(vga, cursor_x, cursor_y, "Error Code: ", COLOR_WHITE);
+    print_hex(vga, cursor_x, cursor_y, error_code, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+    if (vector == 14)  // Page Fault
+    {
+        unsigned int cr2;
+        asm volatile("mov %%cr2, %0" : "=r"(cr2));
+        print(vga, cursor_x, cursor_y, "CR2 (fault addr): ", COLOR_WHITE);
+        print_hex(vga, cursor_x, cursor_y, cr2, COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+        // Decode page fault error code
+        print(vga, cursor_x, cursor_y, "PF flags: ", COLOR_WHITE);
+        if (error_code & 1) print(vga, cursor_x, cursor_y, "P ", COLOR_YELLOW);
+        if (error_code & 2) print(vga, cursor_x, cursor_y, "W/R ", COLOR_YELLOW);
+        if (error_code & 4) print(vga, cursor_x, cursor_y, "U/S ", COLOR_YELLOW);
+        if (error_code & 8) print(vga, cursor_x, cursor_y, "RSVD ", COLOR_YELLOW);
+        if (error_code & 16) print(vga, cursor_x, cursor_y, "I/D ", COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+    }
+
+    print(vga, cursor_x, cursor_y, "\nSystem halted.\n", COLOR_RED);
+
+    asm volatile("cli");
+    while (1) { asm volatile("hlt"); }
+}
+
 // ============================================================
 // IDT initialization
 // ============================================================
@@ -1223,6 +1287,16 @@ void init_idt()
             0x8E
         );
     }
+
+    // Exception handlers WITH error code (override defaults)
+    set_idt_gate(8,  (unsigned int)isr_err_8,  0x08, 0x8E);  // #DF
+    set_idt_gate(10, (unsigned int)isr_err_10, 0x08, 0x8E);  // #TS
+    set_idt_gate(11, (unsigned int)isr_err_11, 0x08, 0x8E);  // #NP
+    set_idt_gate(12, (unsigned int)isr_err_12, 0x08, 0x8E);  // #SS
+    set_idt_gate(13, (unsigned int)isr_err_13, 0x08, 0x8E);  // #GP
+    set_idt_gate(14, (unsigned int)isr_err_14, 0x08, 0x8E);  // #PF
+    set_idt_gate(16, (unsigned int)isr_err_16, 0x08, 0x8E);  // #MF
+    set_idt_gate(17, (unsigned int)isr_err_17, 0x08, 0x8E);  // #AC
 
     // IRQ0
     set_idt_gate(
@@ -1644,7 +1718,7 @@ void init_paging()
         page_directory[i] = 0;
     }
 
-    // Identity map 0-16 MB
+    // Identity map 0-16 MB (kernel mappings: no User bit)
     for (int table = 0; table < 4; table++)
     {
         volatile unsigned int* current_table =
@@ -1657,15 +1731,15 @@ void init_paging()
                 * PAGE_SIZE;
 
             current_table[page] =
-                address | 0x007;
+                address | 0x003;  // Present|RW (no User bit)
         }
 
         page_directory[table] =
             ((unsigned int)current_table)
-            | 0x007;
+            | 0x003;  // Present|RW (no User bit)
     }
 
-    // Heap page table for 16-20 MB.
+    // Heap page table for 16-20 MB (kernel mappings: no User bit)
     volatile unsigned int* heap_table =
         (volatile unsigned int*)HEAP_PAGE_TABLE;
 
@@ -1675,7 +1749,7 @@ void init_paging()
     }
 
     page_directory[4] =
-        HEAP_PAGE_TABLE | 0x007;
+        HEAP_PAGE_TABLE | 0x003;  // Present|RW (no User bit)
 
     write_cr3(PAGE_DIRECTORY);
 
@@ -1698,9 +1772,40 @@ void init_paging()
 // Page map / unmap
 // ============================================================
 
+// Kernel mapping flags (Present|RW, no User bit)
+#define PAGE_FLAGS_KERNEL 0x003
+// User mapping flags (Present|RW|User)
+#define PAGE_FLAGS_USER   0x007
+
+static void page_map_flags(
+    unsigned int virtual_address,
+    unsigned int physical_address,
+    unsigned int flags
+);
+
 void page_map(
     unsigned int virtual_address,
     unsigned int physical_address
+)
+{
+    page_map_flags(virtual_address, physical_address, PAGE_FLAGS_KERNEL);
+}
+
+void page_map_user(
+    unsigned int virtual_address,
+    unsigned int physical_address
+)
+{
+    page_map_flags(virtual_address, physical_address, PAGE_FLAGS_USER);
+}
+
+// Temporary virtual address for initializing new page tables
+#define TEMP_PAGE_TABLE_VADDR 0xFFFFF000
+
+static void page_map_flags(
+    unsigned int virtual_address,
+    unsigned int physical_address,
+    unsigned int flags
 )
 {
     unsigned int directory_index =
@@ -1724,16 +1829,25 @@ void page_map(
             return;
         }
 
+        // Map the new page table at temporary virtual address for initialization
+        unsigned int temp_pde = page_directory[1023];
+        page_directory[1023] = new_table | PAGE_FLAGS_KERNEL;
+        invlpg(TEMP_PAGE_TABLE_VADDR);
+
         volatile unsigned int* table =
-            (volatile unsigned int*)new_table;
+            (volatile unsigned int*)TEMP_PAGE_TABLE_VADDR;
 
         for (int i = 0; i < 1024; i++)
         {
             table[i] = 0;
         }
 
+        // Restore the temporary mapping
+        page_directory[1023] = temp_pde;
+        invlpg(TEMP_PAGE_TABLE_VADDR);
+
         page_directory[directory_index] =
-            new_table | 0x007;
+            new_table | flags;
     }
 
     unsigned int table_address =
@@ -1745,7 +1859,7 @@ void page_map(
 
     page_table[table_index] =
         (physical_address & 0xFFFFF000)
-        | 0x007;
+        | flags;
 
     invlpg(virtual_address);
 }
@@ -2563,6 +2677,14 @@ static unsigned int task_create_user(const char* name, unsigned int entry)
     tasks[slot].user_stack_top = user_stack_top(slot);
     tasks[slot].entry = (TaskFunction)entry;
     tasks[slot].saved_esp = create_user_context(slot, entry);
+
+    // Map the user task's code page and stack page with User bit
+    // (shared address space limitation: affects all tasks)
+    unsigned int code_page = entry & 0xFFFFF000;
+    unsigned int stack_page = (user_stack_top(slot) - 0x1000) & 0xFFFFF000;
+    page_map_user(code_page, code_page);
+    page_map_user(stack_page, stack_page);
+
     irq_restore(flags);
     return pid;
 }
@@ -2652,9 +2774,75 @@ static bool task_kill(unsigned int pid)
     return false;
 }
 
+static unsigned int page_get_flags(unsigned int virtual_address);
+
 static bool user_pointer_is_mapped(unsigned int address)
 {
-    return address >= 0x10000 && address < 0x01000000;
+    if (address < 0x10000 || address >= 0x01000000)
+    {
+        return false;
+    }
+    return page_is_present(address) && (page_get_flags(address) & PAGE_FLAGS_USER);
+}
+
+static unsigned int page_get_flags(unsigned int virtual_address)
+{
+    unsigned int directory_index =
+        virtual_address >> 22;
+
+    unsigned int table_index =
+        (virtual_address >> 12) & 0x3FF;
+
+    unsigned int* page_directory =
+        (unsigned int*)PAGE_DIRECTORY;
+
+    if (
+        !(page_directory[directory_index] & 1)
+    )
+    {
+        return 0;
+    }
+
+    unsigned int table_address =
+        page_directory[directory_index]
+        & 0xFFFFF000;
+
+    volatile unsigned int* page_table =
+        (volatile unsigned int*)table_address;
+
+    return page_table[table_index] & 0xFFF;
+}
+
+static bool user_string_is_valid(const char* str, unsigned int max_len)
+{
+    if (str == 0)
+    {
+        return false;
+    }
+
+    unsigned int addr = (unsigned int)str;
+    unsigned int end = addr + max_len;
+    if (end < addr)
+    {
+        return false;  // overflow
+    }
+
+    for (unsigned int a = addr; a < end; a++)
+    {
+        if (!user_pointer_is_mapped(a))
+        {
+            return false;
+        }
+        if (a % PAGE_SIZE == 0 && a != addr)
+        {
+            // Check next page
+            if (!user_pointer_is_mapped(a))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // INT 0x80 ABI: EAX=syscall number, EBX=first argument, EAX=result.
@@ -2681,7 +2869,7 @@ extern "C" unsigned int dispatch_syscall(unsigned int saved_esp)
 
     if (syscall_number == 2)
     {
-        if (!user_pointer_is_mapped(frame[8]))
+        if (!user_string_is_valid((const char*)frame[8], 256))
         {
             frame[11] = 0xFFFFFFFF;
         }

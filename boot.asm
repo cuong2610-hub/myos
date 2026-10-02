@@ -69,6 +69,12 @@ load_kernel:
 kernel_loaded:
 
 ; ------------------------------------------------------------
+; Enable A20 line
+; ------------------------------------------------------------
+
+    call enable_a20
+
+; ------------------------------------------------------------
 ; E820 memory map
 ; ------------------------------------------------------------
 
@@ -147,6 +153,52 @@ protected_mode:
     jmp eax
 
 [BITS 16]
+
+; ------------------------------------------------------------
+; A20 enable (compact)
+; ------------------------------------------------------------
+
+enable_a20:
+    ; Fast A20 gate (port 0x92) - works on most modern systems
+    in al, 0x92
+    test al, 2
+    jnz .a20_done
+    or al, 2
+    and al, 0xFE
+    out 0x92, al
+    in al, 0x92
+    test al, 2
+    jnz .a20_done
+
+    ; Keyboard controller fallback
+    call .kbc_wait
+    mov al, 0xAD
+    out 0x64, al
+    call .kbc_wait
+    mov al, 0xD0
+    out 0x64, al
+    call .kbc_wait
+    in al, 0x60
+    push ax
+    call .kbc_wait
+    mov al, 0xD1
+    out 0x64, al
+    call .kbc_wait
+    pop ax
+    or al, 2
+    out 0x60, al
+    call .kbc_wait
+    mov al, 0xAE
+    out 0x64, al
+
+.a20_done:
+    ret
+
+.kbc_wait:
+    in al, 0x64
+    test al, 2
+    jnz .kbc_wait
+    ret
 
 ; ------------------------------------------------------------
 ; GDT

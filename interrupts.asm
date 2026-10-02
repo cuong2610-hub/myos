@@ -13,9 +13,10 @@ extern interrupt_handler
 extern timer_interrupt
 extern syscall_handler
 extern mouse_interrupt_handler
+extern exception_handler
 
 ; ------------------------------------------------------------
-; Default handler
+; Default handler (no error code)
 ; ------------------------------------------------------------
 
 isr_default:
@@ -31,12 +32,61 @@ isr_default:
     mov fs, ax
     mov gs, ax
 
+    push dword 0          ; dummy error code for uniform frame
+    push esp
+    call exception_handler
+    add esp, 8
+
     pop gs
     pop fs
     pop es
     pop ds
     popa
     iretd
+
+; ------------------------------------------------------------
+; Exception handlers WITH error code (CPU-pushed)
+; Vectors: 8=#DF, 10=#TS, 11=#NP, 12=#SS, 13=#GP, 14=#PF, 16=#MF, 17=#AC
+; Each pushes error code, then jumps to common handler
+; ------------------------------------------------------------
+
+%macro ISR_ERR 1
+    global isr_err_%1
+isr_err_%1:
+    pusha
+    push ds
+    push es
+    push fs
+    push gs
+
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+
+    ; Error code already on stack from CPU
+    push esp
+    call exception_handler
+    add esp, 8
+
+    pop gs
+    pop fs
+    pop es
+    pop ds
+    popa
+    add esp, 4          ; pop error code
+    iretd
+%endmacro
+
+ISR_ERR 8       ; #DF - Double Fault
+ISR_ERR 10      ; #TS - Invalid TSS
+ISR_ERR 11      ; #NP - Segment Not Present
+ISR_ERR 12      ; #SS - Stack Segment Fault
+ISR_ERR 13      ; #GP - General Protection Fault
+ISR_ERR 14      ; #PF - Page Fault
+ISR_ERR 16      ; #MF - x87 FPU Floating-Point Error
+ISR_ERR 17      ; #AC - Alignment Check
 
 ; ------------------------------------------------------------
 ; Timer IRQ0
