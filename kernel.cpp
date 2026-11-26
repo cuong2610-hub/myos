@@ -1866,6 +1866,7 @@ void free_page(
 #define HEAP_PAGE_TABLE 0x00105000
 #define RECURSIVE_PAGE_TABLES 0xFFC00000
 #define RECURSIVE_PAGE_DIRECTORY 0xFFFFF000
+#define PAGE_TABLE_SCRATCH 0x013FF000
 
 #define HEAP_START 0x01000000
 
@@ -1953,6 +1954,12 @@ static void page_map_flags(
     unsigned int physical_address,
     unsigned int flags
 );
+static unsigned int irq_save();
+static void irq_restore(unsigned int flags);
+static void sync_shared_kernel_pde(
+    unsigned int directory_index,
+    unsigned int entry
+);
 
 void page_map(
     unsigned int virtual_address,
@@ -1968,14 +1975,6 @@ void page_map_user_readonly(
 )
 {
     page_map_flags(virtual_address, physical_address, PAGE_FLAGS_USER_RO);
-}
-
-void page_map_user_writable(
-    unsigned int virtual_address,
-    unsigned int physical_address
-)
-{
-    page_map_flags(virtual_address, physical_address, PAGE_FLAGS_USER_RW);
 }
 
 static volatile unsigned int* page_directory_entries()
@@ -1996,18 +1995,21 @@ static void page_map_flags(
     unsigned int flags
 )
 {
+    unsigned int saved_flags = irq_save();
     unsigned int directory_index =
         virtual_address >> 22;
 
     unsigned int table_index =
         (virtual_address >> 12) & 0x3FF;
 
-    if (directory_index == 1023)
+    if (directory_index == 1023 || virtual_address == PAGE_TABLE_SCRATCH)
     {
+        irq_restore(saved_flags);
         return;
     }
 
     volatile unsigned int* page_directory = page_directory_entries();
+    unsigned int old_directory_entry = page_directory[directory_index];
 
     if (
         !(page_directory[directory_index] & 1)
@@ -2018,6 +2020,7 @@ static void page_map_flags(
 
         if (new_table == 0)
         {
+            irq_restore(saved_flags);
             return;
         }
 
@@ -2052,6 +2055,42 @@ static void page_map_flags(
         | flags;
 
     invlpg(virtual_address);
+    if (directory_index != 0 &&
+        page_directory[directory_index] != old_directory_entry)
+    {
+        sync_shared_kernel_pde(
+            directory_index,
+            page_directory[directory_index]
+        );
+    }
+    irq_restore(saved_flags);
+}
+
+static bool map_page_scratch(unsigned int physical_address)
+{
+    if ((physical_address & 0xFFF) != 0)
+    {
+        return false;
+    }
+
+    volatile unsigned int* table = page_table_entries(4);
+    unsigned int index = (PAGE_TABLE_SCRATCH >> 12) & 0x3FF;
+    if (table[index] & 1)
+    {
+        return false;
+    }
+
+    table[index] = physical_address | PAGE_FLAGS_KERNEL;
+    invlpg(PAGE_TABLE_SCRATCH);
+    return true;
+}
+
+static void unmap_page_scratch()
+{
+    volatile unsigned int* table = page_table_entries(4);
+    unsigned int index = (PAGE_TABLE_SCRATCH >> 12) & 0x3FF;
+    table[index] = 0;
+    invlpg(PAGE_TABLE_SCRATCH);
 }
 
 bool page_is_present(
@@ -2130,7 +2169,7 @@ void page_unmap(
     unsigned int table_index =
         (virtual_address >> 12) & 0x3FF;
 
-    if (directory_index == 1023)
+    if (directory_index == 1023 || virtual_address == PAGE_TABLE_SCRATCH)
     {
         return;
     }
@@ -2215,6 +2254,12 @@ void* kmalloc(
 
     unsigned int start =
         heap_next_address;
+
+    if (start >= PAGE_TABLE_SCRATCH ||
+        pages > (PAGE_TABLE_SCRATCH - start) / PAGE_SIZE)
+    {
+        return 0;
+    }
 
     unsigned int allocated_pages = 0;
 
@@ -2536,6 +2581,7 @@ extern "C" void user_program()
 #define MAX_TASKS 16
 #define TASK_STACK_SIZE 8192
 #define TASK_STACK_WORDS (TASK_STACK_SIZE / sizeof(unsigned int))
+#define USER_STACK_PAGES (TASK_STACK_SIZE / PAGE_SIZE)
 #define TASK_PRIORITY_NORMAL 1
 #define TASK_PRIORITY_IDLE 0
 #define MAX_SLEEP_MS 2147483640U
@@ -2557,9 +2603,8 @@ enum TaskMode
 
 typedef void (*TaskFunction)();
 
-// Every field below participates in scheduling, accounting, stack setup, or
-// ps output. Tasks share one address space, with Ring 3 page permissions
-// protecting kernel mappings.
+// Every field below participates in scheduling, accounting, address-space
+// ownership, stack setup, or ps output.
 struct Task
 {
     unsigned int pid;
@@ -2574,6 +2619,9 @@ struct Task
     unsigned int saved_esp;
     unsigned int kernel_stack_top;
     unsigned int user_stack_top;
+    unsigned int address_space_cr3;
+    unsigned int user_page_table;
+    unsigned int user_stack_frames[USER_STACK_PAGES];
     unsigned int sleep_until;
     TaskFunction entry;
 };
@@ -2601,6 +2649,164 @@ static inline unsigned int user_stack_top(int index)
     return (unsigned int)(user_stacks[index] + TASK_STACK_WORDS);
 }
 
+static void sync_shared_kernel_pde(
+    unsigned int directory_index,
+    unsigned int entry
+)
+{
+    if (directory_index == 0 || directory_index >= 1023)
+    {
+        return;
+    }
+
+    unsigned int flags = irq_save();
+    if (!map_page_scratch(PAGE_DIRECTORY))
+    {
+        asm volatile("cli");
+        while (1) { asm volatile("hlt"); }
+    }
+    ((volatile unsigned int*)PAGE_TABLE_SCRATCH)[directory_index] = entry;
+    unmap_page_scratch();
+
+    for (int i = 0; i < MAX_TASKS; i++)
+    {
+        unsigned int cr3 = tasks[i].address_space_cr3;
+        if (cr3 == 0)
+        {
+            continue;
+        }
+        if (!map_page_scratch(cr3))
+        {
+            asm volatile("cli");
+            while (1) { asm volatile("hlt"); }
+        }
+        ((volatile unsigned int*)PAGE_TABLE_SCRATCH)[directory_index] = entry;
+        unmap_page_scratch();
+    }
+    irq_restore(flags);
+}
+
+static void discard_unpublished_address_space(
+    unsigned int cr3,
+    unsigned int page_table,
+    const unsigned int* stack_frames
+)
+{
+    for (unsigned int i = 0; i < USER_STACK_PAGES; i++)
+    {
+        if (stack_frames[i] != 0)
+        {
+            free_page(stack_frames[i]);
+        }
+    }
+    if (page_table != 0) free_page(page_table);
+    if (cr3 != 0) free_page(cr3);
+}
+
+static bool create_user_address_space(int index)
+{
+    unsigned int flags = irq_save();
+    if (index < 0 || index >= MAX_TASKS ||
+        (read_cr3() & 0xFFFFF000) != PAGE_DIRECTORY)
+    {
+        irq_restore(flags);
+        return false;
+    }
+
+    unsigned int cr3 = alloc_page();
+    unsigned int user_table = alloc_page();
+    unsigned int stack_frames[USER_STACK_PAGES] = {0};
+    if (cr3 == 0 || user_table == 0)
+    {
+        discard_unpublished_address_space(cr3, user_table, stack_frames);
+        irq_restore(flags);
+        return false;
+    }
+
+    for (unsigned int i = 0; i < USER_STACK_PAGES; i++)
+    {
+        stack_frames[i] = alloc_page();
+        if (stack_frames[i] == 0)
+        {
+            discard_unpublished_address_space(cr3, user_table, stack_frames);
+            irq_restore(flags);
+            return false;
+        }
+        if (!map_page_scratch(stack_frames[i]))
+        {
+            discard_unpublished_address_space(cr3, user_table, stack_frames);
+            irq_restore(flags);
+            return false;
+        }
+        volatile unsigned int* contents =
+            (volatile unsigned int*)PAGE_TABLE_SCRATCH;
+        for (unsigned int word = 0; word < PAGE_SIZE / sizeof(unsigned int); word++)
+        {
+            contents[word] = 0;
+        }
+        unmap_page_scratch();
+    }
+
+    if (!map_page_scratch(cr3))
+    {
+        discard_unpublished_address_space(cr3, user_table, stack_frames);
+        irq_restore(flags);
+        return false;
+    }
+    volatile unsigned int* new_directory =
+        (volatile unsigned int*)PAGE_TABLE_SCRATCH;
+    volatile unsigned int* kernel_directory = page_directory_entries();
+    for (unsigned int i = 0; i < 1023; i++)
+    {
+        new_directory[i] = kernel_directory[i] & ~PAGE_FLAGS_USER;
+    }
+    new_directory[0] = user_table | PAGE_FLAGS_USER_RW;
+    new_directory[1023] = cr3 | PAGE_FLAGS_KERNEL;
+    unmap_page_scratch();
+
+    if (!map_page_scratch(user_table))
+    {
+        discard_unpublished_address_space(cr3, user_table, stack_frames);
+        irq_restore(flags);
+        return false;
+    }
+    volatile unsigned int* new_table =
+        (volatile unsigned int*)PAGE_TABLE_SCRATCH;
+    volatile unsigned int* kernel_table = page_table_entries(0);
+    for (unsigned int i = 0; i < 1024; i++)
+    {
+        new_table[i] = kernel_table[i];
+    }
+
+    for (int task = 0; task < MAX_TASKS; task++)
+    {
+        unsigned int stack_page =
+            (user_stack_top(task) - TASK_STACK_SIZE) >> 12;
+        for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
+        {
+            new_table[stack_page + page] &= ~PAGE_FLAGS_USER;
+        }
+    }
+
+    unsigned int stack_page =
+        (user_stack_top(index) - TASK_STACK_SIZE) >> 12;
+    for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
+    {
+        new_table[stack_page + page] =
+            stack_frames[page] | PAGE_FLAGS_USER_RW;
+    }
+    unmap_page_scratch();
+
+    tasks[index].address_space_cr3 = cr3;
+    tasks[index].user_page_table = user_table;
+    for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
+    {
+        tasks[index].user_stack_frames[page] = stack_frames[page];
+    }
+    irq_restore(flags);
+    return true;
+}
+
 static void task_reset(int index)
 {
     tasks[index].pid = 0;
@@ -2615,6 +2821,12 @@ static void task_reset(int index)
     tasks[index].saved_esp = 0;
     tasks[index].kernel_stack_top = kernel_stack_top(index);
     tasks[index].user_stack_top = 0;
+    tasks[index].address_space_cr3 = 0;
+    tasks[index].user_page_table = 0;
+    for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
+    {
+        tasks[index].user_stack_frames[page] = 0;
+    }
     tasks[index].sleep_until = 0;
     tasks[index].entry = 0;
 }
@@ -2682,21 +2894,37 @@ static int find_next_task()
     return best;
 }
 
-static void set_user_stack_access(int index, bool user_access)
+static bool create_user_address_space(int index);
+
+static bool release_user_address_space(Task& task)
 {
-    unsigned int stack_page =
-        (user_stack_top(index) - TASK_STACK_SIZE) & 0xFFFFF000;
-    for (unsigned int offset = 0; offset < TASK_STACK_SIZE; offset += PAGE_SIZE)
+    unsigned int cr3 = task.address_space_cr3;
+    if (cr3 == 0)
     {
-        if (user_access)
+        return true;
+    }
+
+    if ((read_cr3() & 0xFFFFF000) == cr3)
+    {
+        return false;
+    }
+
+    for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
+    {
+        if (task.user_stack_frames[page] != 0)
         {
-            page_map_user_writable(stack_page + offset, stack_page + offset);
-        }
-        else
-        {
-            page_map(stack_page + offset, stack_page + offset);
+            free_page(task.user_stack_frames[page]);
+            task.user_stack_frames[page] = 0;
         }
     }
+    if (task.user_page_table != 0)
+    {
+        free_page(task.user_page_table);
+        task.user_page_table = 0;
+    }
+    free_page(cr3);
+    task.address_space_cr3 = 0;
+    return true;
 }
 
 static unsigned int activate_next_task()
@@ -2710,19 +2938,28 @@ static unsigned int activate_next_task()
         next = 1;
     }
 
-    if (previous != next && task_is_valid(previous) &&
-        tasks[previous].mode == TASK_MODE_USER)
-    {
-        set_user_stack_access(previous, false);
-    }
-
     current_task = next;
     tasks[current_task].state = TASK_RUNNING;
     tasks[current_task].runs++;
     tss.esp0 = tasks[current_task].kernel_stack_top;
-    if (tasks[current_task].mode == TASK_MODE_USER)
+    unsigned int next_cr3 = tasks[current_task].mode == TASK_MODE_USER
+        ? tasks[current_task].address_space_cr3
+        : PAGE_DIRECTORY;
+    if (next_cr3 == 0)
     {
-        set_user_stack_access(current_task, true);
+        asm volatile("cli");
+        while (1) { asm volatile("hlt"); }
+    }
+    if ((read_cr3() & 0xFFFFF000) != next_cr3)
+    {
+        write_cr3(next_cr3);
+    }
+
+    if (previous != next && task_is_valid(previous) &&
+        tasks[previous].state == TASK_DEAD &&
+        tasks[previous].mode == TASK_MODE_USER)
+    {
+        release_user_address_space(tasks[previous]);
     }
     return tasks[current_task].saved_esp;
 }
@@ -2881,6 +3118,11 @@ static unsigned int task_create_kernel(const char* name, TaskFunction entry)
         return 0;
     }
 
+    if (!release_user_address_space(tasks[slot]))
+    {
+        irq_restore(flags);
+        return 0;
+    }
     task_reset(slot);
     tasks[slot].pid = pid;
     tasks[slot].ppid = tasks[current_task].pid;
@@ -2905,6 +3147,11 @@ static unsigned int task_create_user(const char* name, unsigned int entry)
         return 0;
     }
 
+    if (!release_user_address_space(tasks[slot]))
+    {
+        irq_restore(flags);
+        return 0;
+    }
     task_reset(slot);
     tasks[slot].pid = pid;
     tasks[slot].ppid = tasks[current_task].pid;
@@ -2916,8 +3163,9 @@ static unsigned int task_create_user(const char* name, unsigned int entry)
     tasks[slot].entry = (TaskFunction)entry;
     tasks[slot].saved_esp = create_user_context(slot, entry);
 
-    // User pages are shared in this address space; kernel pages remain
-    // supervisor-only. Code and constants are read-only, stacks are writable.
+    // Keep the existing fixed virtual addresses for the embedded program.
+    // Address-space creation clones these read-only pages and gives this task
+    // private writable stack frames.
     for (unsigned int address = (unsigned int)&__usertext_start;
          address < (unsigned int)&__usertext_end;
          address += PAGE_SIZE)
@@ -2929,6 +3177,12 @@ static unsigned int task_create_user(const char* name, unsigned int entry)
          address += PAGE_SIZE)
     {
         page_map_user_readonly(address, address);
+    }
+    if (!create_user_address_space(slot))
+    {
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
     }
     irq_restore(flags);
     return pid;
@@ -2996,17 +3250,24 @@ extern "C" unsigned int timer_interrupt(unsigned int saved_esp)
 
 static bool task_kill(unsigned int pid)
 {
+    unsigned int flags = irq_save();
     if (pid == 0 || pid == tasks[current_task].pid)
     {
+        irq_restore(flags);
         return false;
     }
 
-    unsigned int flags = irq_save();
     for (int i = 2; i < MAX_TASKS; i++)
     {
         if (tasks[i].pid == pid && tasks[i].state != TASK_UNUSED &&
             tasks[i].state != TASK_DEAD)
         {
+            if (tasks[i].mode == TASK_MODE_USER &&
+                !release_user_address_space(tasks[i]))
+            {
+                irq_restore(flags);
+                return false;
+            }
             tasks[i].state = TASK_DEAD;
             tasks[i].sleep_until = 0;
             tasks[i].entry = 0;
@@ -3561,7 +3822,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS v2.6\n",
+            "\nMyOS v2.7\n",
             COLOR_CYAN
         );
 
@@ -3614,7 +3875,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS kernel v2.6\n",
+            "\nMyOS kernel v2.7\n",
             COLOR_CYAN
         );
 
@@ -4407,7 +4668,7 @@ extern "C" void _start()
         vga,
         cursor_x,
         cursor_y,
-        "              MyOS v2.6\n",
+        "              MyOS v2.7\n",
         COLOR_GREEN
     );
     print(
