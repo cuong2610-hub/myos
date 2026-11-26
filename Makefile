@@ -64,10 +64,23 @@ os-image.bin: boot.bin kernel.bin
 run: os-image.bin
 	$(QEMU) -drive format=raw,file=os-image.bin -no-reboot -no-shutdown
 
+run-serial: os-image.bin
+	$(QEMU) -drive format=raw,file=os-image.bin -no-reboot -no-shutdown -serial stdio
+
+# Headless boot smoke test: QEMU writes the mirrored COM1 console to serial.log.
+test: os-image.bin
+	@$(RM) -f serial.log
+	@timeout -s KILL 8 $(QEMU) -drive format=raw,file=os-image.bin \
+		-no-reboot -no-shutdown -display none -monitor none \
+		-serial file:serial.log >/dev/null 2>&1 || true
+	@grep -q "Kernel started successfully" serial.log \
+		&& echo "TEST PASS: kernel booted and reached the shell" \
+		|| (echo "TEST FAIL: boot marker missing"; cat serial.log; exit 1)
+
 debug: os-image.bin
 	$(QEMU) -drive format=raw,file=os-image.bin -no-reboot -no-shutdown -d int,cpu_reset -D qemu.log
 
 clean:
-	$(RM) -f *.bin *.o *.pe *.elf *.log
+	$(RM) -f *.bin *.o *.pe *.elf *.log src/*.o src/*/*.o
 
-.PHONY: all run debug clean
+.PHONY: all run run-serial test debug clean

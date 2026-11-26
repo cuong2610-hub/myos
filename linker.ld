@@ -14,7 +14,21 @@ SECTIONS
         *(.text*)
     }
 
-    .rodata ALIGN(16) :
+    .usertext ALIGN(4096) :
+    {
+        __usertext_start = .;
+        KEEP(*(.usertext))
+        __usertext_end = .;
+    }
+
+    .userrodata ALIGN(4096) :
+    {
+        __userrodata_start = .;
+        KEEP(*(.userrodata))
+        __userrodata_end = .;
+    }
+
+    .rodata ALIGN(4096) :
     {
         *(.rdata*)
         *(.rodata*)
@@ -32,6 +46,11 @@ SECTIONS
         *(COMMON)
         __bss_end = .;
     }
+
+    __memory_bitmap_start = ALIGN(__bss_end, 4096);
+    __memory_bitmap_end = __memory_bitmap_start + 0x20000;
+    ASSERT(__memory_bitmap_end <= 0x88000,
+           "PMM bitmap overlaps the early kernel stack")
 
     /DISCARD/ :
     {
