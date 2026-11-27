@@ -11,6 +11,9 @@
 #include "mm/pmm.h"
 #include "sched/task.h"
 #include "user/demo.h"
+#include "fs/ustar.h"
+#include "fs/vfs.h"
+#include "fs/initrd.h"
 
 static volatile unsigned int st_worker_a_count = 0;
 static volatile unsigned int st_worker_b_count = 0;
@@ -526,6 +529,500 @@ static bool test_input_and_irq()
     return empty_after;
 }
 
+static void st_zero_mem(void* ptr, unsigned int size)
+{
+    unsigned char* p = (unsigned char*)ptr;
+    for (unsigned int i = 0; i < size; i++)
+    {
+        p[i] = 0;
+    }
+}
+
+static void st_copy_str(char* dst, unsigned int max_len, const char* src)
+{
+    unsigned int i = 0;
+    while (i < max_len && src[i] != '\0')
+    {
+        dst[i] = src[i];
+        i++;
+    }
+}
+
+static void st_write_octal(char* dst, unsigned int width, unsigned int value)
+{
+    if (width == 0)
+    {
+        return;
+    }
+    dst[width - 1] = '\0';
+    for (int i = (int)width - 2; i >= 0; i--)
+    {
+        dst[i] = (char)('0' + (value & 7U));
+        value >>= 3;
+    }
+}
+
+static void st_finalize_ustar_header(UstarHeader* hdr)
+{
+    static const char magic_str[6] = {'u', 's', 't', 'a', 'r', '\0'};
+    for (int i = 0; i < 6; i++)
+    {
+        hdr->magic[i] = magic_str[i];
+    }
+    hdr->version[0] = '0';
+    hdr->version[1] = '0';
+
+    unsigned int sum = ustar_header_checksum(hdr);
+    st_write_octal(hdr->chksum, 7U, sum);
+    hdr->chksum[7] = ' ';
+}
+
+static void st_build_synthetic_archive(unsigned char* buf, unsigned int buf_size)
+{
+    st_zero_mem(buf, buf_size);
+
+    // Block 0: directory "./dir/"
+    UstarHeader* h0 = (UstarHeader*)(buf + 0);
+    st_copy_str(h0->name, 100U, "./dir/");
+    st_write_octal(h0->mode, 8U, 0755U);
+    st_write_octal(h0->size, 12U, 0U);
+    h0->typeflag = '5';
+    st_finalize_ustar_header(h0);
+
+    // Block 1 + Block 2: regular file "./dir/msg.txt" (13 bytes)
+    static const char msg[] = "Hello, USTAR!";
+    UstarHeader* h1 = (UstarHeader*)(buf + 512);
+    st_copy_str(h1->name, 100U, "./dir/msg.txt");
+    st_write_octal(h1->mode, 8U, 0644U);
+    st_write_octal(h1->size, 12U, 13U);
+    h1->typeflag = '0';
+    st_finalize_ustar_header(h1);
+    for (unsigned int i = 0; i < 13U; i++)
+    {
+        buf[1024U + i] = (unsigned char)msg[i];
+    }
+
+    // Block 3: empty regular file "./empty.txt" (0 bytes)
+    UstarHeader* h2 = (UstarHeader*)(buf + 1536);
+    st_copy_str(h2->name, 100U, "./empty.txt");
+    st_write_octal(h2->mode, 8U, 0644U);
+    st_write_octal(h2->size, 12U, 0U);
+    h2->typeflag = '0';
+    st_finalize_ustar_header(h2);
+
+    // Blocks 4 & 5 remain all-zero EOF blocks.
+}
+
+static bool test_ustar()
+{
+    const unsigned int arch_size = 6U * USTAR_BLOCK_SIZE;
+    unsigned char* archive_buf = (unsigned char*)kmalloc(arch_size);
+    if (archive_buf == 0)
+    {
+        return false;
+    }
+
+    st_build_synthetic_archive(archive_buf, arch_size);
+
+    UstarArchive arch;
+    if (!ustar_init(&arch, archive_buf, arch_size) ||
+        !arch.valid || arch.entry_count != 3U)
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // Lookup root, directory, non-empty file, and empty file.
+    UstarEntryInfo info;
+    if (!ustar_find(&arch, "/", &info) || info.type != USTAR_TYPE_DIR)
+    {
+        kfree(archive_buf);
+        return false;
+    }
+    if (!ustar_find(&arch, "/dir", &info) || info.type != USTAR_TYPE_DIR)
+    {
+        kfree(archive_buf);
+        return false;
+    }
+    if (!ustar_find(&arch, "/dir/msg.txt", &info) ||
+        info.type != USTAR_TYPE_FILE || info.size != 13U || info.data == 0)
+    {
+        kfree(archive_buf);
+        return false;
+    }
+    static const char expected[] = "Hello, USTAR!";
+    for (unsigned int i = 0; i < 13U; i++)
+    {
+        if (info.data[i] != (unsigned char)expected[i])
+        {
+            kfree(archive_buf);
+            return false;
+        }
+    }
+    if (!ustar_find(&arch, "/empty.txt", &info) ||
+        info.type != USTAR_TYPE_FILE || info.size != 0U)
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // Invalid and missing lookups.
+    if (ustar_find(&arch, "/missing.txt", &info) ||
+        ustar_find(&arch, "dir/msg.txt", &info) ||
+        ustar_find(&arch, "/dir/../dir/msg.txt", &info) ||
+        ustar_find(&arch, "", &info) ||
+        ustar_find(&arch, 0, &info))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // Directory listing.
+    UstarDirEntry entries[8];
+    if (ustar_list_dir(&arch, "/", entries, 8) != 2)
+    {
+        kfree(archive_buf);
+        return false;
+    }
+    if (ustar_list_dir(&arch, "/dir", entries, 8) != 1 ||
+        !string_equal(entries[0].name, "msg.txt") ||
+        entries[0].type != USTAR_TYPE_FILE ||
+        entries[0].size != 13U)
+    {
+        kfree(archive_buf);
+        return false;
+    }
+    if (ustar_list_dir(&arch, "/dir/msg.txt", entries, 8) != -1 ||
+        ustar_list_dir(&arch, "/nope", entries, 8) != -1)
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // Malformed archive rejections.
+    if (ustar_init(&arch, 0, 1024U) ||
+        ustar_init(&arch, archive_buf, 0U) ||
+        ustar_init(&arch, archive_buf, 513U))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // 1. Bad magic.
+    st_build_synthetic_archive(archive_buf, arch_size);
+    ((UstarHeader*)archive_buf)->magic[0] = 'X';
+    if (ustar_init(&arch, archive_buf, arch_size))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // 2. Bad checksum (valid magic, corrupted name byte).
+    st_build_synthetic_archive(archive_buf, arch_size);
+    ((UstarHeader*)archive_buf)->name[2] = 'Z';
+    if (ustar_init(&arch, archive_buf, arch_size))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // 3. Invalid octal digit in size (even with valid checksum).
+    st_build_synthetic_archive(archive_buf, arch_size);
+    UstarHeader* bad_h1 = (UstarHeader*)(archive_buf + 512);
+    bad_h1->size[10] = '9';
+    st_finalize_ustar_header(bad_h1);
+    if (ustar_init(&arch, archive_buf, arch_size))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // 4. Out-of-bounds / oversized file size (valid checksum).
+    st_build_synthetic_archive(archive_buf, arch_size);
+    bad_h1 = (UstarHeader*)(archive_buf + 512);
+    st_write_octal(bad_h1->size, 12U, 0x01000000U);
+    st_finalize_ustar_header(bad_h1);
+    if (ustar_init(&arch, archive_buf, arch_size))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // 5. Octal integer overflow (11 '7's = 0177777777777 > 32-bit max).
+    st_build_synthetic_archive(archive_buf, arch_size);
+    bad_h1 = (UstarHeader*)(archive_buf + 512);
+    for (int i = 0; i < 11; i++)
+    {
+        bad_h1->size[i] = '7';
+    }
+    bad_h1->size[11] = '\0';
+    st_finalize_ustar_header(bad_h1);
+    if (ustar_init(&arch, archive_buf, arch_size))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // 6. Directory with non-zero size.
+    st_build_synthetic_archive(archive_buf, arch_size);
+    UstarHeader* bad_h0 = (UstarHeader*)archive_buf;
+    st_write_octal(bad_h0->size, 12U, 512U);
+    st_finalize_ustar_header(bad_h0);
+    if (ustar_init(&arch, archive_buf, arch_size))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // 7. Unsupported typeflag.
+    st_build_synthetic_archive(archive_buf, arch_size);
+    bad_h1 = (UstarHeader*)(archive_buf + 512);
+    bad_h1->typeflag = '9';
+    st_finalize_ustar_header(bad_h1);
+    if (ustar_init(&arch, archive_buf, arch_size))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    // 8. Path traversal in archive header.
+    st_build_synthetic_archive(archive_buf, arch_size);
+    bad_h1 = (UstarHeader*)(archive_buf + 512);
+    st_zero_mem(bad_h1->name, 100U);
+    st_copy_str(bad_h1->name, 100U, "../evil");
+    st_finalize_ustar_header(bad_h1);
+    if (ustar_init(&arch, archive_buf, arch_size))
+    {
+        kfree(archive_buf);
+        return false;
+    }
+
+    kfree(archive_buf);
+    return true;
+}
+
+static bool test_vfs()
+{
+    unsigned int open_before = vfs_open_count();
+
+    // Verify expected files exist on mounted initrd.
+    int h = vfs_open("/hello.txt");
+    if (h < 0)
+    {
+        return false;
+    }
+
+    char buf[64];
+    int n1 = vfs_read(h, buf, 5U);
+    if (n1 != 5 || buf[0] != 'H' || buf[1] != 'e' || buf[2] != 'l' ||
+        buf[3] != 'l' || buf[4] != 'o')
+    {
+        vfs_close(h);
+        return false;
+    }
+
+    // Read until EOF and verify subsequent read returns 0.
+    int total = n1;
+    int chunk = 0;
+    while ((chunk = vfs_read(h, buf, sizeof(buf))) > 0)
+    {
+        total += chunk;
+    }
+    if (chunk != 0 || total <= 5 || vfs_read(h, buf, sizeof(buf)) != 0)
+    {
+        vfs_close(h);
+        return false;
+    }
+
+    // Null buffer with non-zero size must fail.
+    if (vfs_read(h, 0, 4U) != -1)
+    {
+        vfs_close(h);
+        return false;
+    }
+
+    if (vfs_close(h) != 0)
+    {
+        return false;
+    }
+
+    // Double close and read after close must fail.
+    if (vfs_close(h) != -1 || vfs_read(h, buf, 4U) != -1)
+    {
+        return false;
+    }
+
+    // Invalid handles.
+    if (vfs_read(-1, buf, 4U) != -1 ||
+        vfs_read(VFS_MAX_OPEN_FILES, buf, 4U) != -1 ||
+        vfs_close(-1) != -1 ||
+        vfs_close(VFS_MAX_OPEN_FILES) != -1)
+    {
+        return false;
+    }
+
+    // Lookup /bin/hello and /readme.txt.
+    int h_bin = vfs_open("/bin/hello");
+    int h_readme = vfs_open("/readme.txt");
+    if (h_bin < 0 || h_readme < 0)
+    {
+        if (h_bin >= 0) vfs_close(h_bin);
+        if (h_readme >= 0) vfs_close(h_readme);
+        return false;
+    }
+    vfs_close(h_bin);
+    vfs_close(h_readme);
+
+    // Invalid paths and directory open rejection.
+    if (vfs_open(0) >= 0 ||
+        vfs_open("") >= 0 ||
+        vfs_open("hello.txt") >= 0 ||
+        vfs_open("/") >= 0 ||
+        vfs_open("/bin") >= 0 ||
+        vfs_open("/bin/") >= 0 ||
+        vfs_open("/hello.txt/") >= 0 ||
+        vfs_open("/../hello.txt") >= 0 ||
+        vfs_open("/nonexistent.txt") >= 0)
+    {
+        return false;
+    }
+
+    // Directory listing via VFS.
+    VfsDirEntry entries[16];
+    int root_count = vfs_readdir("/", entries, 16);
+    if (root_count < 3)
+    {
+        return false;
+    }
+    bool saw_bin = false;
+    bool saw_hello = false;
+    bool saw_readme = false;
+    for (int i = 0; i < root_count; i++)
+    {
+        if (string_equal(entries[i].name, "bin") &&
+            entries[i].type == VFS_NODE_DIR)
+        {
+            saw_bin = true;
+        }
+        if (string_equal(entries[i].name, "hello.txt") &&
+            entries[i].type == VFS_NODE_FILE)
+        {
+            saw_hello = true;
+        }
+        if (string_equal(entries[i].name, "readme.txt") &&
+            entries[i].type == VFS_NODE_FILE)
+        {
+            saw_readme = true;
+        }
+    }
+    if (!saw_bin || !saw_hello || !saw_readme)
+    {
+        return false;
+    }
+
+    int bin_count = vfs_readdir("/bin/", entries, 16);
+    if (bin_count != 1 || !string_equal(entries[0].name, "hello") ||
+        entries[0].type != VFS_NODE_FILE)
+    {
+        return false;
+    }
+    if (vfs_readdir("/hello.txt", entries, 16) != -1 ||
+        vfs_readdir("bin", entries, 16) != -1 ||
+        vfs_readdir("/missing_dir", entries, 16) != -1)
+    {
+        return false;
+    }
+
+    // Isolated temporary mount to test empty file handling via VFS without
+    // modifying the live root filesystem.
+    const unsigned int tmp_size = 6U * USTAR_BLOCK_SIZE;
+    unsigned char* tmp_buf = (unsigned char*)kmalloc(tmp_size);
+    if (tmp_buf == 0)
+    {
+        return false;
+    }
+    st_build_synthetic_archive(tmp_buf, tmp_size);
+    UstarArchive tmp_arch;
+    if (!ustar_init(&tmp_arch, tmp_buf, tmp_size))
+    {
+        kfree(tmp_buf);
+        return false;
+    }
+    if (!vfs_mount("/__st_tmp", ustar_get_vfs_ops(), &tmp_arch))
+    {
+        kfree(tmp_buf);
+        return false;
+    }
+
+    int h_empty = vfs_open("/__st_tmp/empty.txt");
+    bool empty_ok = (h_empty >= 0);
+    if (empty_ok)
+    {
+        if (vfs_read(h_empty, buf, sizeof(buf)) != 0 ||
+            vfs_read(h_empty, buf, 1U) != 0)
+        {
+            empty_ok = false;
+        }
+        if (vfs_close(h_empty) != 0)
+        {
+            empty_ok = false;
+        }
+    }
+
+    bool unmounted = vfs_unmount("/__st_tmp");
+    kfree(tmp_buf);
+    if (!unmounted || !empty_ok)
+    {
+        return false;
+    }
+
+    return vfs_open_count() == open_before;
+}
+
+static bool test_initrd()
+{
+    const InitrdState* st = initrd_get_state();
+    if (st == 0 || st->status != INITRD_STATUS_MOUNTED)
+    {
+        return false;
+    }
+
+    if (st->boot_info.magic != INITRD_INFO_MAGIC ||
+        st->boot_info.version != INITRD_INFO_VERSION ||
+        st->boot_info.phys_addr != INITRD_PHYS_ADDR ||
+        st->boot_info.size == 0 ||
+        st->boot_info.size > INITRD_MAX_SIZE ||
+        !(st->boot_info.flags & INITRD_FLAG_PRESENT) ||
+        (st->boot_info.flags & INITRD_FLAG_TOO_LARGE))
+    {
+        return false;
+    }
+
+    if (!initrd_validate_bounds(st->boot_info.phys_addr, st->boot_info.size))
+    {
+        return false;
+    }
+
+    // Valid maximum boundary.
+    if (!initrd_validate_bounds(INITRD_PHYS_ADDR, INITRD_MAX_SIZE))
+    {
+        return false;
+    }
+
+    // Reject out-of-range, zero, oversized, and overflowing ranges.
+    if (initrd_validate_bounds(0x100000U, 512U) ||
+        initrd_validate_bounds(MEMORY_START, 512U) ||
+        initrd_validate_bounds(INITRD_PHYS_ADDR, 0U) ||
+        initrd_validate_bounds(INITRD_PHYS_ADDR, INITRD_MAX_SIZE + 1U) ||
+        initrd_validate_bounds(0x1F0000U, 0x20000U) ||
+        initrd_validate_bounds(0x180000U, 0xFFFFFF00U))
+    {
+        return false;
+    }
+
+    return true;
+}
+
 bool run_selftest_suite(
     volatile unsigned char* vga,
     int& cursor_x,
@@ -538,15 +1035,16 @@ bool run_selftest_suite(
     bool run_sched = run_all || string_equal(target, "sched");
     bool run_user = run_all || string_equal(target, "user");
     bool run_input = run_all || string_equal(target, "input");
+    bool run_fs = run_all || string_equal(target, "fs");
 
-    if (!run_mem && !run_sched && !run_user && !run_input)
+    if (!run_mem && !run_sched && !run_user && !run_input && !run_fs)
     {
         print(vga, cursor_x, cursor_y,
-              "\nUsage: selftest [all|mem|sched|user|input]\n", COLOR_RED);
+              "\nUsage: selftest [all|mem|sched|user|input|fs]\n", COLOR_RED);
         return false;
     }
 
-    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.8 self-tests...\n", COLOR_CYAN);
+    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.1 self-tests...\n", COLOR_CYAN);
 
     bool all_ok = true;
 
@@ -580,6 +1078,17 @@ bool run_selftest_suite(
         bool input_ok = test_input_and_irq();
         st_report(vga, cursor_x, cursor_y, "INPUT_IRQ", input_ok);
         all_ok = all_ok && input_ok;
+    }
+
+    if (run_fs)
+    {
+        bool ustar_ok = test_ustar();
+        st_report(vga, cursor_x, cursor_y, "USTAR", ustar_ok);
+        bool vfs_ok = test_vfs();
+        st_report(vga, cursor_x, cursor_y, "VFS", vfs_ok);
+        bool initrd_ok = test_initrd();
+        st_report(vga, cursor_x, cursor_y, "INITRD", initrd_ok);
+        all_ok = all_ok && ustar_ok && vfs_ok && initrd_ok;
     }
 
     if (all_ok)

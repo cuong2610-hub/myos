@@ -11,6 +11,8 @@
 #include "mm/heap.h"
 #include "mm/paging.h"
 #include "sched/task.h"
+#include "fs/initrd.h"
+#include "fs/vfs.h"
 #include "kernel/shell.h"
 
 // ============================================================
@@ -72,7 +74,7 @@ extern "C" void _start()
         vga,
         cursor_x,
         cursor_y,
-        "              MyOS v2.8\n",
+        "              MyOS v2.9.1\n",
         COLOR_GREEN
     );
     print(
@@ -107,6 +109,9 @@ extern "C" void _start()
     print(vga, cursor_x, cursor_y, "Boot: paging...\n", COLOR_WHITE);
     init_paging();
 
+    print(vga, cursor_x, cursor_y, "Boot: initrd & VFS...\n", COLOR_WHITE);
+    bool initrd_ok = init_initrd_vfs();
+
     print(vga, cursor_x, cursor_y, "Boot: tasks...\n", COLOR_WHITE);
     init_tasks();
 
@@ -117,6 +122,20 @@ extern "C" void _start()
     print(vga, cursor_x, cursor_y, "Paging enabled.\n", COLOR_WHITE);
     print(vga, cursor_x, cursor_y, "Kernel heap enabled.\n", COLOR_WHITE);
     print(vga, cursor_x, cursor_y, "Preemptive scheduler + Ring 3 + mouse enabled.\n", COLOR_WHITE);
+    if (initrd_ok)
+    {
+        const InitrdState* initrd = initrd_get_state();
+        print(vga, cursor_x, cursor_y, "Initrd USTAR mounted at / (", COLOR_WHITE);
+        print_number(vga, cursor_x, cursor_y, initrd->boot_info.size, COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, " bytes).\n", COLOR_WHITE);
+    }
+    else
+    {
+        const InitrdState* initrd = initrd_get_state();
+        print(vga, cursor_x, cursor_y, "Initrd unavailable (", COLOR_RED);
+        print(vga, cursor_x, cursor_y, initrd_status_string(initrd->status), COLOR_RED);
+        print(vga, cursor_x, cursor_y, ").\n", COLOR_RED);
+    }
     print(vga, cursor_x, cursor_y, "Type 'help' to see commands.\n\n", COLOR_WHITE);
 
     char command[128];

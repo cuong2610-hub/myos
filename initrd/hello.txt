@@ -1,0 +1,2 @@
+Hello from MyOS initrd filesystem!
+This file was loaded from the initial ramdisk.

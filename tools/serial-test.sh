@@ -18,7 +18,7 @@ rm -f "$LOG"
 "$QEMU_BIN" \
     -drive format=raw,file=os-image.bin \
     -no-reboot -no-shutdown -display none -monitor none \
-    -serial "tcp:127.0.0.1:${PORT},server,nowait" \
+    -serial "tcp:127.0.0.1:${PORT},server" \
     >/dev/null 2>&1 &
 QPID=$!
 
@@ -70,6 +70,7 @@ send_cmd()
 read_until_quiet 2
 
 send_cmd "help" 1
+send_cmd "about" 1
 send_cmd "ver" 1
 send_cmd "mem" 1
 send_cmd "heap" 1
@@ -84,6 +85,13 @@ send_cmd "kill 5" 1
 send_cmd "sleep 30" 1
 send_cmd "yield" 1
 send_cmd "echo hello_myos_v28" 1
+send_cmd "fsinfo" 1
+send_cmd "ls" 1
+send_cmd "ls /bin" 1
+send_cmd "cat hello.txt" 1
+send_cmd "cat readme.txt" 1
+send_cmd "cat /bin/hello" 1
+send_cmd "cat /missing.txt" 1
 send_cmd "usertest" 2
 send_cmd "selftest all" 3
 send_cmd "mem" 1
@@ -112,9 +120,9 @@ check_absent()
     fi
 }
 
-check_present "MyOS v2.8" "boot banner"
+check_present "MyOS v2.9.1" "boot banner"
 check_present "Available commands:" "help output"
-check_present "MyOS kernel v2.8" "ver output"
+check_present "MyOS kernel v2.9.1" "ver output"
 check_present "kfree: OK" "heap command output"
 check_present "Mapped virtual 0x40000000" "map command output"
 check_present "Unmapped 0x40000000" "unmap command output"
@@ -132,6 +140,18 @@ check_present "\[TEST\] PAGING: PASS" "Paging self-test"
 check_present "\[TEST\] SCHEDULER: PASS" "Scheduler self-test"
 check_present "\[TEST\] RING3: PASS" "Ring 3 self-test"
 check_present "\[TEST\] INPUT_IRQ: PASS" "Input & IRQ self-test"
+check_present "\[TEST\] USTAR: PASS" "USTAR parser self-test"
+check_present "\[TEST\] VFS: PASS" "VFS self-test"
+check_present "\[TEST\] INITRD: PASS" "Initrd bounds self-test"
+check_present "Initrd USTAR mounted at /" "initrd boot mount message"
+check_present "Initrd status : MOUNTED" "fsinfo mounted status"
+check_present "/ -> ustar" "fsinfo VFS root mount"
+check_present "hello.txt" "ls hello.txt output"
+check_present "readme.txt" "ls readme.txt output"
+check_present "Hello from MyOS initrd filesystem!" "cat hello.txt output"
+check_present "MyOS v2.9.1 - Initrd Filesystem" "cat readme.txt output"
+check_present "#!/bin/hello - placeholder user program" "cat /bin/hello output"
+check_present "cat: '/missing.txt': file not found" "missing file error output"
 check_present "R3_SYSCALL_OK" "Ring 3 syscall validation"
 check_present "R3_FAULT_START" "Ring 3 fault test start"
 check_present "User task terminated." "Ring 3 fault isolation"

@@ -5,6 +5,7 @@ OBJCOPY ?= objcopy
 DD ?= dd
 CAT ?= cat
 RM ?= rm
+TAR ?= tar
 QEMU ?= qemu-system-i386
 QEMU_FLAGS ?= -no-reboot -no-shutdown
 
@@ -37,9 +38,14 @@ LDFLAGS = -m i386pe \
     -T linker.ld \
     --entry=_start
 
+STAGE2_SECTORS = 4
+INITRD_DIR = initrd
+INITRD_MAX_BYTES = 983040
+
 SRCS = $(wildcard src/*.cpp) $(wildcard src/*/*.cpp)
 OBJS = $(patsubst src/%.cpp,build/%.o,$(SRCS))
 DEPS = $(OBJS:.o=.d)
+INITRD_DEPS = $(shell find $(INITRD_DIR) 2>/dev/null)
 
 all: os-image.bin
 
@@ -61,20 +67,54 @@ kernel.bin: kernel.pe
 		$(DD) if=/dev/zero bs=1 count=$$PAD >> kernel.bin 2>/dev/null; \
 	fi
 
-boot.bin: boot.asm kernel.bin
-	@bytes=$$(wc -c < kernel.bin); \
-	sectors=$$(( (bytes + 511) / 512 )); \
-	$(NASM) -f bin -dKERNEL_SECTORS=$$sectors boot.asm -o boot.bin
+initrd.tar: $(INITRD_DEPS)
+	$(TAR) --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \
+		-C $(INITRD_DIR) -cf $@ .
+	@ibytes=$$(wc -c < $@); \
+	if [ $$ibytes -gt $(INITRD_MAX_BYTES) ]; then \
+		echo "ERROR: $@ ($$ibytes bytes) exceeds INITRD_MAX_SIZE ($(INITRD_MAX_BYTES) bytes)"; \
+		$(RM) -f $@; \
+		exit 1; \
+	fi
+
+boot.bin: boot.asm
+	$(NASM) -f bin -dSTAGE2_SECTORS=$(STAGE2_SECTORS) boot.asm -o boot.bin
 	@size=$$(wc -c < boot.bin); \
 	if [ $$size -ne 512 ]; then \
 		echo "ERROR: boot.bin must be exactly 512 bytes, got $$size"; \
 		exit 1; \
 	fi
 
-os-image.bin: boot.bin kernel.bin
-	$(CAT) boot.bin kernel.bin > os-image.bin
-	@echo "Kernel binary: $$(wc -c < kernel.bin) bytes"
-	@echo "Kernel sectors: $$(( $$(wc -c < kernel.bin) / 512 ))"
+stage2.bin: stage2.asm kernel.bin initrd.tar
+	@kbytes=$$(wc -c < kernel.bin); \
+	ksectors=$$(( (kbytes + 511) / 512 )); \
+	ibytes=$$(wc -c < initrd.tar); \
+	isectors=$$(( (ibytes + 511) / 512 )); \
+	klba=$$(( 1 + $(STAGE2_SECTORS) )); \
+	ilba=$$(( klba + ksectors )); \
+	$(NASM) -f bin \
+		-dKERNEL_LBA=$$klba \
+		-dKERNEL_SECTORS=$$ksectors \
+		-dINITRD_LBA=$$ilba \
+		-dINITRD_SECTORS=$$isectors \
+		-dINITRD_SIZE=$$ibytes \
+		stage2.asm -o stage2.bin
+	@size=$$(wc -c < stage2.bin); \
+	max_bytes=$$(( $(STAGE2_SECTORS) * 512 )); \
+	if [ $$size -gt $$max_bytes ]; then \
+		echo "ERROR: stage2.bin ($$size bytes) exceeds $$max_bytes bytes"; \
+		exit 1; \
+	fi; \
+	pad=$$(( max_bytes - size )); \
+	if [ $$pad -gt 0 ]; then \
+		$(DD) if=/dev/zero bs=1 count=$$pad >> stage2.bin 2>/dev/null; \
+	fi
+
+os-image.bin: boot.bin stage2.bin kernel.bin initrd.tar
+	$(CAT) boot.bin stage2.bin kernel.bin initrd.tar > os-image.bin
+	@echo "Stage2 binary: $$(wc -c < stage2.bin) bytes ($(STAGE2_SECTORS) sectors)"
+	@echo "Kernel binary: $$(wc -c < kernel.bin) bytes ($$(( $$(wc -c < kernel.bin) / 512 )) sectors)"
+	@echo "Initrd archive: $$(wc -c < initrd.tar) bytes ($$(( $$(wc -c < initrd.tar) / 512 )) sectors)"
 	@echo "OS image:      $$(wc -c < os-image.bin) bytes"
 
 run: os-image.bin
@@ -104,7 +144,7 @@ debug: os-image.bin
 
 clean:
 	$(RM) -rf build
-	$(RM) -f *.bin *.o *.pe *.elf *.log *.d
+	$(RM) -f *.bin *.o *.pe *.elf *.log *.d *.tar
 
 -include $(DEPS)
 

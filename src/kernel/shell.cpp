@@ -12,8 +12,259 @@
 #include "mm/paging.h"
 #include "mm/heap.h"
 #include "sched/task.h"
+#include "fs/vfs.h"
+#include "fs/initrd.h"
 #include "lib/string.h"
 #include "user/demo.h"
+
+static bool resolve_shell_path(
+    const char* raw_arg,
+    char* out_path,
+    unsigned int out_size
+)
+{
+    if (raw_arg == 0 || out_path == 0 || out_size < 2U)
+    {
+        return false;
+    }
+
+    unsigned int start = 0;
+    while (raw_arg[start] == ' ')
+    {
+        start++;
+    }
+
+    unsigned int end = start;
+    while (raw_arg[end] != '\0')
+    {
+        end++;
+    }
+    while (end > start && raw_arg[end - 1] == ' ')
+    {
+        end--;
+    }
+
+    unsigned int len = end - start;
+    if (len == 0)
+    {
+        return false;
+    }
+
+    unsigned int pos = 0;
+    if (raw_arg[start] != '/')
+    {
+        out_path[pos++] = '/';
+    }
+
+    if (pos + len >= out_size)
+    {
+        return false;
+    }
+
+    for (unsigned int i = 0; i < len; i++)
+    {
+        out_path[pos++] = raw_arg[start + i];
+    }
+    out_path[pos] = '\0';
+    return true;
+}
+
+static void shell_cmd_ls(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    const char* command
+)
+{
+    char path[VFS_MAX_PATH];
+    if (string_equal(command, "ls") ||
+        !resolve_shell_path(command + 3, path, VFS_MAX_PATH))
+    {
+        path[0] = '/';
+        path[1] = '\0';
+    }
+
+    VfsDirEntry entries[VFS_MAX_DIR_ENTRIES];
+    int count = vfs_readdir(path, entries, VFS_MAX_DIR_ENTRIES);
+    if (count < 0)
+    {
+        VfsStat st;
+        if (vfs_stat(path, &st) && st.type == VFS_NODE_FILE)
+        {
+            print(vga, cursor_x, cursor_y, "\nls: '", COLOR_RED);
+            print(vga, cursor_x, cursor_y, path, COLOR_RED);
+            print(vga, cursor_x, cursor_y, "': not a directory\n", COLOR_RED);
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y, "\nls: '", COLOR_RED);
+            print(vga, cursor_x, cursor_y, path, COLOR_RED);
+            print(vga, cursor_x, cursor_y, "': no such directory\n", COLOR_RED);
+        }
+        return;
+    }
+
+    if (count == 0)
+    {
+        print(vga, cursor_x, cursor_y, "\n(empty)\n", COLOR_YELLOW);
+        return;
+    }
+
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+    for (int i = 0; i < count; i++)
+    {
+        if (entries[i].type == VFS_NODE_DIR)
+        {
+            print(vga, cursor_x, cursor_y, "<DIR>   ", COLOR_CYAN);
+            print(vga, cursor_x, cursor_y, "        ", COLOR_WHITE);
+            print(vga, cursor_x, cursor_y, entries[i].name, COLOR_CYAN);
+            print(vga, cursor_x, cursor_y, "/\n", COLOR_CYAN);
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y, "<FILE>  ", COLOR_GREEN);
+            print_number(vga, cursor_x, cursor_y, entries[i].size, COLOR_YELLOW);
+            print(vga, cursor_x, cursor_y, " B  ", COLOR_WHITE);
+            print(vga, cursor_x, cursor_y, entries[i].name, COLOR_WHITE);
+            print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+        }
+    }
+}
+
+static void shell_cmd_cat(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    const char* command
+)
+{
+    char path[VFS_MAX_PATH];
+    if (string_equal(command, "cat") ||
+        !resolve_shell_path(command + 4, path, VFS_MAX_PATH))
+    {
+        print(vga, cursor_x, cursor_y, "\nUsage: cat <path>\n", COLOR_RED);
+        return;
+    }
+
+    int handle = vfs_open(path);
+    if (handle < 0)
+    {
+        VfsStat st;
+        if (vfs_stat(path, &st) && st.type == VFS_NODE_DIR)
+        {
+            print(vga, cursor_x, cursor_y, "\ncat: '", COLOR_RED);
+            print(vga, cursor_x, cursor_y, path, COLOR_RED);
+            print(vga, cursor_x, cursor_y, "': is a directory\n", COLOR_RED);
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y, "\ncat: '", COLOR_RED);
+            print(vga, cursor_x, cursor_y, path, COLOR_RED);
+            print(vga, cursor_x, cursor_y, "': file not found\n", COLOR_RED);
+        }
+        return;
+    }
+
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+    char buf[256];
+    int bytes_read = 0;
+    char last_char = '\n';
+    while ((bytes_read = vfs_read(handle, buf, sizeof(buf))) > 0)
+    {
+        for (int i = 0; i < bytes_read; i++)
+        {
+            unsigned char ch = (unsigned char)buf[i];
+            if (ch == '\r')
+            {
+                continue;
+            }
+            if (ch == '\n' || ch == '\t' || (ch >= 0x20 && ch <= 0x7E))
+            {
+                put_char(vga, cursor_x, cursor_y, (char)ch, COLOR_WHITE);
+                last_char = (char)ch;
+            }
+            else
+            {
+                put_char(vga, cursor_x, cursor_y, '.', COLOR_WHITE);
+                last_char = '.';
+            }
+        }
+    }
+
+    if (bytes_read < 0)
+    {
+        print(vga, cursor_x, cursor_y, "\ncat: read error\n", COLOR_RED);
+    }
+    else if (last_char != '\n')
+    {
+        print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+    }
+
+    vfs_close(handle);
+}
+
+static void shell_cmd_fsinfo(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y
+)
+{
+    const InitrdState* st = initrd_get_state();
+
+    print(vga, cursor_x, cursor_y, "\nFilesystem & Initrd Info\n", COLOR_CYAN);
+
+    print(vga, cursor_x, cursor_y, "Initrd status : ", COLOR_WHITE);
+    print(
+        vga,
+        cursor_x,
+        cursor_y,
+        initrd_status_string(st->status),
+        st->status == INITRD_STATUS_MOUNTED ? COLOR_GREEN : COLOR_RED
+    );
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+    print(vga, cursor_x, cursor_y, "BootInfo addr : ", COLOR_WHITE);
+    print_hex(vga, cursor_x, cursor_y, INITRD_INFO_ADDR, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+    print(vga, cursor_x, cursor_y, "Phys address  : ", COLOR_WHITE);
+    print_hex(vga, cursor_x, cursor_y, st->boot_info.phys_addr, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+    print(vga, cursor_x, cursor_y, "Initrd size   : ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, st->boot_info.size, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, " / ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, st->boot_info.max_size, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, " bytes\n", COLOR_WHITE);
+
+    print(vga, cursor_x, cursor_y, "VFS mounts    : ", COLOR_WHITE);
+    unsigned int mcount = vfs_mount_count();
+    print_number(vga, cursor_x, cursor_y, mcount, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+    for (unsigned int i = 0; i < mcount; i++)
+    {
+        VfsFsInfo info;
+        if (vfs_get_mount_info(i, &info))
+        {
+            print(vga, cursor_x, cursor_y, "  ", COLOR_WHITE);
+            print(vga, cursor_x, cursor_y, info.mount_point, COLOR_CYAN);
+            print(vga, cursor_x, cursor_y, " -> ", COLOR_WHITE);
+            print(vga, cursor_x, cursor_y, info.fs_type, COLOR_GREEN);
+            print(vga, cursor_x, cursor_y, " (", COLOR_WHITE);
+            print_number(vga, cursor_x, cursor_y, info.entry_count, COLOR_YELLOW);
+            print(vga, cursor_x, cursor_y, " entries, ", COLOR_WHITE);
+            print_number(vga, cursor_x, cursor_y, info.total_bytes, COLOR_YELLOW);
+            print(vga, cursor_x, cursor_y, " bytes)\n", COLOR_WHITE);
+        }
+    }
+
+    print(vga, cursor_x, cursor_y, "Open handles  : ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, vfs_open_count(), COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, " / ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, VFS_MAX_OPEN_FILES, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+}
 const char* task_state_name(TaskState state)
 {
     if (state == TASK_READY) return "READY";
@@ -199,6 +450,30 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
+            "  ls [dir] List directory contents\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  cat <f>  Display file contents\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  fsinfo Show initrd & VFS status\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
             "  echo   Print text\n",
             COLOR_WHITE
         );
@@ -226,7 +501,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS v2.8\n",
+            "\nMyOS v2.9.1\n",
             COLOR_CYAN
         );
 
@@ -270,6 +545,14 @@ void run_command(
             COLOR_WHITE
         );
 
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "Initrd + USTAR VFS enabled.\n",
+            COLOR_WHITE
+        );
+
         return;
     }
 
@@ -279,7 +562,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS kernel v2.8\n",
+            "\nMyOS kernel v2.9.1\n",
             COLOR_CYAN
         );
 
@@ -1006,6 +1289,24 @@ void run_command(
     if (string_starts_with(command, "selftest "))
     {
         run_selftest_suite(vga, cursor_x, cursor_y, command + 9);
+        return;
+    }
+
+    if (string_equal(command, "ls") || string_starts_with(command, "ls "))
+    {
+        shell_cmd_ls(vga, cursor_x, cursor_y, command);
+        return;
+    }
+
+    if (string_equal(command, "cat") || string_starts_with(command, "cat "))
+    {
+        shell_cmd_cat(vga, cursor_x, cursor_y, command);
+        return;
+    }
+
+    if (string_equal(command, "fsinfo"))
+    {
+        shell_cmd_fsinfo(vga, cursor_x, cursor_y);
         return;
     }
 

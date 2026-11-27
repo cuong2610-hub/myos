@@ -1,0 +1,31 @@
+[1mdiff --git a/boot.asm b/boot.asm[m
+[1mindex 10b73b1..fc68137 100644[m
+[1m--- a/boot.asm[m
+[1m+++ b/boot.asm[m
+[36m@@ -5,6 +5,10 @@[m
+ %define KERNEL_SECTORS 1[m
+ %endif[m
+ [m
+[32m+[m[32m%ifndef KERNEL_ONLY_SECTORS[m
+[32m+[m[32m%define KERNEL_ONLY_SECTORS KERNEL_SECTORS[m
+[32m+[m[32m%endif[m
+[32m+[m
+ KERNEL_SEGMENT equ 0x1000[m
+ KERNEL_ADDRESS equ 0x10000[m
+ [m
+[1mdiff --git a/src/kernel/config.h b/src/kernel/config.h[m
+[1mindex 6a38d7f..45da7b9 100644[m
+[1m--- a/src/kernel/config.h[m
+[1m+++ b/src/kernel/config.h[m
+[36m@@ -14,6 +14,11 @@[m
+ [m
+ #define PAGE_SIZE 4096[m
+ [m
+[32m+[m[32m// Initrd boot metadata passed by the bootloader at physical addresses.[m
+[32m+[m[32m#define INITRD_INFO_ADDR  0x0900[m
+[32m+[m[32m#define INITRD_PHYS_ADDR  0x110000[m
+[32m+[m[32m#define INITRD_MAX_SIZE   (0x200000 - 0x110000)[m
+[32m+[m
+ extern "C" unsigned int __bss_start;[m
+ extern "C" unsigned int __bss_end;[m
+ extern "C" unsigned char __memory_bitmap_start;[m

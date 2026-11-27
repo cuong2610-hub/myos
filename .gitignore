@@ -5,6 +5,7 @@ build/
 *.pe
 *.elf
 *.s
+*.tar
 
 # Runtime logs and debug captures
 *.log

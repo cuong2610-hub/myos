@@ -14,6 +14,26 @@
 
 #define PAGE_SIZE 4096
 
+// Initrd boot metadata passed by the bootloader at physical addresses.
+#define INITRD_INFO_ADDR    0x0900
+#define INITRD_PHYS_ADDR    0x110000
+#define INITRD_MAX_SIZE     (0x200000 - 0x110000)
+
+#define INITRD_INFO_MAGIC   0x494E5244U
+#define INITRD_INFO_VERSION 1U
+#define INITRD_FLAG_PRESENT   (1U << 0)
+#define INITRD_FLAG_TOO_LARGE (1U << 1)
+
+struct InitrdBootInfo
+{
+    unsigned int magic;
+    unsigned int version;
+    unsigned int phys_addr;
+    unsigned int size;
+    unsigned int max_size;
+    unsigned int flags;
+} __attribute__((packed));
+
 extern "C" unsigned int __bss_start;
 extern "C" unsigned int __bss_end;
 extern "C" unsigned char __memory_bitmap_start;
