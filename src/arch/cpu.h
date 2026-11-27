@@ -1,0 +1,52 @@
+#pragma once
+
+static inline unsigned char inb(unsigned short port)
+{
+    unsigned char value;
+    asm volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline void outb(unsigned short port, unsigned char value)
+{
+    asm volatile("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline unsigned int read_cr0()
+{
+    unsigned int value;
+    asm volatile("mov %%cr0, %0" : "=r"(value));
+    return value;
+}
+
+static inline unsigned int read_cr3()
+{
+    unsigned int value;
+    asm volatile("mov %%cr3, %0" : "=r"(value));
+    return value;
+}
+
+static inline void write_cr3(unsigned int value)
+{
+    asm volatile("mov %0, %%cr3" : : "r"(value) : "memory");
+}
+
+static inline void invlpg(unsigned int address)
+{
+    asm volatile("invlpg (%0)" : : "r"(address) : "memory");
+}
+
+static inline unsigned int irq_save()
+{
+    unsigned int flags;
+    asm volatile("pushfl; popl %0" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static inline void irq_restore(unsigned int flags)
+{
+    if (flags & 0x200)
+    {
+        asm volatile("sti" : : : "memory");
+    }
+}

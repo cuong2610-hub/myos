@@ -1,0 +1,22 @@
+# Build output
+build/
+*.o
+*.bin
+*.pe
+*.elf
+*.s
+
+# Runtime logs and debug captures
+*.log
+serial.log
+qemu.log
+screen.ppm
+screen.png
+shot.png
+shot.ppm
+
+# Local scratch scripts
+.tmp_*
+
+# Agent/tool state
+.qwen/

@@ -7,7 +7,14 @@ CAT = cat
 RM = rm
 QEMU = qemu-system-i386
 
+# -march=i386 + -mno-sse/-mno-mmx/-mno-80387 keep GCC from emitting FPU/SSE
+# instructions. CR4.OSFXSR is never set, so any SSE op faults (#UD) long
+# before the IDT exists -> triple fault.
 CXXFLAGS = -m32 \
+    -march=i386 \
+    -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
+    -O2 \
+    -Wall -Wextra \
     -ffreestanding \
     -fno-pie \
     -fno-stack-protector \
@@ -18,24 +25,30 @@ CXXFLAGS = -m32 \
     -fno-builtin \
     -fno-unwind-tables \
     -fno-asynchronous-unwind-tables \
+    -fno-strict-aliasing \
     -ffunction-sections \
-    -fdata-sections
+    -fdata-sections \
+    -Isrc
 
 LDFLAGS = -m i386pe \
     --image-base 0x0 \
     -T linker.ld \
     --entry=_start
 
+SRCS = $(wildcard src/*.cpp) $(wildcard src/*/*.cpp)
+OBJS = $(patsubst src/%.cpp,build/%.o,$(SRCS))
+
 all: os-image.bin
 
-kernel.o: kernel.cpp
-	$(CXX) $(CXXFLAGS) -c kernel.cpp -o kernel.o
+build/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 interrupts.o: interrupts.asm
 	$(NASM) -f elf32 interrupts.asm -o interrupts.o
 
-kernel.pe: kernel.o interrupts.o linker.ld
-	$(LD) $(LDFLAGS) -o kernel.pe kernel.o interrupts.o
+kernel.pe: $(OBJS) interrupts.o linker.ld
+	$(LD) $(LDFLAGS) -o kernel.pe $(OBJS) interrupts.o
 
 kernel.bin: kernel.pe
 	$(OBJCOPY) -O binary kernel.pe kernel.bin
@@ -81,6 +94,7 @@ debug: os-image.bin
 	$(QEMU) -drive format=raw,file=os-image.bin -no-reboot -no-shutdown -d int,cpu_reset -D qemu.log
 
 clean:
-	$(RM) -f *.bin *.o *.pe *.elf *.log src/*.o src/*/*.o
+	$(RM) -rf build
+	$(RM) -f *.bin *.o *.pe *.elf *.log
 
 .PHONY: all run run-serial test debug clean
