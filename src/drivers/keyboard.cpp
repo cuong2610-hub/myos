@@ -18,22 +18,29 @@
 volatile int keyboard_buffer[KEYBOARD_BUFFER_SIZE];
 volatile unsigned int keyboard_head = 0;
 volatile unsigned int keyboard_tail = 0;
+volatile unsigned int keyboard_dropped = 0;
 volatile bool shift_pressed = false;
 volatile bool extended_scancode = false;
 
 void keyboard_push(int key)
 {
+    unsigned int flags = irq_save();
+
     unsigned int next =
         (keyboard_head + 1)
         % KEYBOARD_BUFFER_SIZE;
 
     if (next == keyboard_tail)
     {
+        keyboard_dropped = keyboard_dropped + 1;
+        irq_restore(flags);
         return;
     }
 
     keyboard_buffer[keyboard_head] = key;
     keyboard_head = next;
+
+    irq_restore(flags);
 }
 
 char scancode_to_ascii(
@@ -134,31 +141,47 @@ char scancode_to_ascii(
 
 bool keyboard_available()
 {
-    return keyboard_head != keyboard_tail;
+    unsigned int flags = irq_save();
+    bool available = (keyboard_head != keyboard_tail);
+    irq_restore(flags);
+    return available;
+}
+
+bool keyboard_try_get(int& key)
+{
+    unsigned int flags = irq_save();
+    if (keyboard_head == keyboard_tail)
+    {
+        irq_restore(flags);
+        return false;
+    }
+
+    key = keyboard_buffer[keyboard_tail];
+    keyboard_tail =
+        (keyboard_tail + 1)
+        % KEYBOARD_BUFFER_SIZE;
+
+    irq_restore(flags);
+    return true;
 }
 
 int keyboard_get()
 {
-    while (1)
+    int key = KEY_NONE;
+    while (!keyboard_try_get(key))
     {
-        if (keyboard_available())
+        // Only halt when interrupts are enabled; otherwise an empty buffer
+        // with IF=0 would wait forever.
+        if (read_eflags() & 0x200)
         {
-            asm volatile("cli");
-
-            int key =
-                keyboard_buffer[keyboard_tail];
-
-            keyboard_tail =
-                (keyboard_tail + 1)
-                % KEYBOARD_BUFFER_SIZE;
-
-            asm volatile("sti");
-
-            return key;
+            asm volatile("hlt");
         }
-
-        asm volatile("hlt");
+        else
+        {
+            return KEY_NONE;
+        }
     }
+    return key;
 }
 
 

@@ -36,10 +36,17 @@ static inline void invlpg(unsigned int address)
     asm volatile("invlpg (%0)" : : "r"(address) : "memory");
 }
 
-static inline unsigned int irq_save()
+static inline unsigned int read_eflags()
 {
     unsigned int flags;
     asm volatile("pushfl; popl %0" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static inline unsigned int irq_save()
+{
+    unsigned int flags;
+    asm volatile("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
     return flags;
 }
 
@@ -48,5 +55,9 @@ static inline void irq_restore(unsigned int flags)
     if (flags & 0x200)
     {
         asm volatile("sti" : : : "memory");
+    }
+    else
+    {
+        asm volatile("cli" : : : "memory");
     }
 }

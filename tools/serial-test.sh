@@ -1,5 +1,6 @@
 #!/bin/bash
-# Headless shell test: boot MyOS, send a command over COM1 and check the reply.
+# Headless shell & kernel self-test: boot MyOS, drive the shell over COM1,
+# and verify commands, memory consistency, scheduler, Ring 3, and self-tests.
 #
 # QEMU on Windows does not read a piped stdin for `-serial stdio`, so this
 # uses a TCP serial backend plus bash's /dev/tcp client instead.
@@ -9,11 +10,12 @@
 set -u
 
 PORT="${1:-${SERIAL_TEST_PORT:-5599}}"
+QEMU_BIN="${QEMU:-qemu-system-i386}"
 LOG="serial-shell.log"
 
 rm -f "$LOG"
 
-qemu-system-i386 \
+"$QEMU_BIN" \
     -drive format=raw,file=os-image.bin \
     -no-reboot -no-shutdown -display none -monitor none \
     -serial "tcp:127.0.0.1:${PORT},server,nowait" \
@@ -29,30 +31,125 @@ cleanup()
 }
 trap cleanup EXIT
 
-# Give QEMU time to create the listening socket, then open COM1.
-sleep 1
-if ! exec 3<>"/dev/tcp/127.0.0.1/${PORT}"; then
+# Poll until QEMU opens the TCP serial socket (up to 6 seconds).
+CONNECTED=0
+for _ in $(seq 1 30); do
+    if ! kill -0 "$QPID" 2>/dev/null; then
+        echo "TEST FAIL: QEMU exited before opening COM1 socket on port ${PORT}" >&2
+        exit 1
+    fi
+    if exec 3<>"/dev/tcp/127.0.0.1/${PORT}" 2>/dev/null; then
+        CONNECTED=1
+        break
+    fi
+    sleep 0.2
+done
+
+if [ "$CONNECTED" -ne 1 ]; then
     echo "TEST FAIL: cannot connect to the COM1 socket on port ${PORT}" >&2
     exit 1
 fi
 
-# Let the guest reach the shell prompt before typing.
-sleep 2
-printf 'help\r' >&3
+read_until_quiet()
+{
+    local timeout_s="${1:-2}"
+    while IFS= read -r -N 1 -t "$timeout_s" ch <&3; do
+        printf '%s' "$ch" >> "$LOG"
+    done
+}
 
-# Read one byte at a time so nothing is lost when QEMU is killed, and stop
-# after 2 seconds of silence.
-while IFS= read -r -n 1 -t 2 ch <&3; do
-    printf '%s' "$ch" >> "$LOG"
-done
+send_cmd()
+{
+    local cmd="$1"
+    local wait_s="${2:-1}"
+    printf '%s\r' "$cmd" >&3
+    read_until_quiet "$wait_s"
+}
+
+# Wait for initial boot banner and shell prompt.
+read_until_quiet 2
+
+send_cmd "help" 1
+send_cmd "ver" 1
+send_cmd "mem" 1
+send_cmd "heap" 1
+send_cmd "map" 1
+send_cmd "map" 1
+send_cmd "unmap" 1
+send_cmd "ps" 1
+send_cmd "run" 1
+send_cmd "kill 0" 1
+send_cmd "kill 1" 1
+send_cmd "kill 5" 1
+send_cmd "sleep 30" 1
+send_cmd "yield" 1
+send_cmd "echo hello_myos_v28" 1
+send_cmd "usertest" 2
+send_cmd "selftest all" 3
+send_cmd "mem" 1
 
 exec 3<&-
 
-if grep -q "Available commands:" "$LOG"; then
-    echo "TEST PASS: shell accepted a command over COM1"
-    exit 0
+check_present()
+{
+    local pattern="$1"
+    local label="$2"
+    if ! grep -q "$pattern" "$LOG"; then
+        echo "TEST FAIL: missing ${label} ('${pattern}')" >&2
+        cat "$LOG" >&2
+        exit 1
+    fi
+}
+
+check_absent()
+{
+    local pattern="$1"
+    local label="$2"
+    if grep -q "$pattern" "$LOG"; then
+        echo "TEST FAIL: unexpected ${label} ('${pattern}')" >&2
+        cat "$LOG" >&2
+        exit 1
+    fi
+}
+
+check_present "MyOS v2.8" "boot banner"
+check_present "Available commands:" "help output"
+check_present "MyOS kernel v2.8" "ver output"
+check_present "kfree: OK" "heap command output"
+check_present "Mapped virtual 0x40000000" "map command output"
+check_present "Unmapped 0x40000000" "unmap command output"
+check_present "1   0   READY" "idle task PID 1 in ps"
+check_present "Started worker PID 5" "run command output"
+check_present "PID 0 is the kernel shell" "kill 0 protection"
+check_present "Task is missing, already dead, or currently running." "kill 1 protection"
+check_present "Killed PID 5" "kill 5 command output"
+check_present "hello_myos_v28" "echo command output"
+check_present "Hello from Ring 3 user mode!" "usertest Ring 3 output"
+check_present "Ring 3 task resumed." "usertest Ring 3 sleep/resume output"
+check_present "\[TEST\] PMM: PASS" "PMM self-test"
+check_present "\[TEST\] HEAP: PASS" "Heap self-test"
+check_present "\[TEST\] PAGING: PASS" "Paging self-test"
+check_present "\[TEST\] SCHEDULER: PASS" "Scheduler self-test"
+check_present "\[TEST\] RING3: PASS" "Ring 3 self-test"
+check_present "\[TEST\] INPUT_IRQ: PASS" "Input & IRQ self-test"
+check_present "R3_SYSCALL_OK" "Ring 3 syscall validation"
+check_present "R3_FAULT_START" "Ring 3 fault test start"
+check_present "User task terminated." "Ring 3 fault isolation"
+check_present "SELFTEST_ALL_PASS" "overall self-test pass marker"
+
+check_absent "R3_SYSCALL_FAIL" "Ring 3 syscall validation failure"
+check_absent "R3_FAULT_SURVIVED" "Ring 3 escaped kernel protection"
+check_absent "SELFTEST_FAIL" "self-test failure"
+check_absent "System halted." "kernel panic"
+
+# Verify free page count before and after map/unmap + selftest all is identical.
+FIRST_FREE=$(tr -d '\r' < "$LOG" | grep "^Free pages  :" | head -n 1 | awk '{print $4}')
+LAST_FREE=$(tr -d '\r' < "$LOG" | grep "^Free pages  :" | tail -n 1 | awk '{print $4}')
+if [ -z "$FIRST_FREE" ] || [ "$FIRST_FREE" != "$LAST_FREE" ]; then
+    echo "TEST FAIL: memory leak detected (Free pages before=${FIRST_FREE}, after=${LAST_FREE})" >&2
+    cat "$LOG" >&2
+    exit 1
 fi
 
-echo "TEST FAIL: no shell reply over COM1" >&2
-cat "$LOG" >&2
-exit 1
+echo "TEST PASS: shell, memory, scheduler, Ring 3, and input tests passed (free pages=${LAST_FREE})"
+exit 0

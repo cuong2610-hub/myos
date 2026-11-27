@@ -36,6 +36,7 @@ extern "C" void _start()
     timer_ticks = 0;
     keyboard_head = 0;
     keyboard_tail = 0;
+    keyboard_dropped = 0;
     shift_pressed = false;
     extended_scancode = false;
     mouse_x = VGA_WIDTH / 2;
@@ -71,7 +72,7 @@ extern "C" void _start()
         vga,
         cursor_x,
         cursor_y,
-        "              MyOS v2.7\n",
+        "              MyOS v2.8\n",
         COLOR_GREEN
     );
     print(
@@ -208,10 +209,10 @@ extern "C" void _start()
     {
         if (mouse_wheel_delta != 0)
         {
-            asm volatile("cli");
+            unsigned int flags = irq_save();
             int wheel = mouse_wheel_delta;
             mouse_wheel_delta = 0;
-            asm volatile("sti");
+            irq_restore(flags);
 
             if (wheel > 0)
             {
@@ -264,13 +265,12 @@ extern "C" void _start()
             }
         }
 
-        if (!keyboard_available())
+        int key = KEY_NONE;
+        if (!keyboard_try_get(key))
         {
             asm volatile("hlt");
             continue;
         }
-
-        int key = keyboard_get();
 
         if (terminal_view_offset > 0)
         {

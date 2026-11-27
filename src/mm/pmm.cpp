@@ -1,4 +1,5 @@
 #include "mm/pmm.h"
+#include "arch/cpu.h"
 #include "kernel/config.h"
 
 // ============================================================
@@ -244,6 +245,8 @@ void init_memory_manager()
 
 unsigned int alloc_page()
 {
+    unsigned int flags = irq_save();
+
     for (
         unsigned int page =
             MEMORY_START / PAGE_SIZE;
@@ -259,10 +262,12 @@ unsigned int alloc_page()
 
             free_memory_pages--;
 
+            irq_restore(flags);
             return page * PAGE_SIZE;
         }
     }
 
+    irq_restore(flags);
     return 0;
 }
 
@@ -290,11 +295,13 @@ void free_page(
         return;
     }
 
+    unsigned int flags = irq_save();
     if (bitmap_test(page))
     {
         bitmap_clear(page);
         free_memory_pages++;
     }
+    irq_restore(flags);
 }
 
 

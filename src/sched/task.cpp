@@ -137,6 +137,30 @@ static bool create_user_address_space(int index)
         }
     }
 
+    // Grant Ring 3 read-only access to embedded user code and rodata only in
+    // this process's private page table, keeping the kernel page directory
+    // strictly supervisor-only.
+    for (unsigned int address = (unsigned int)&__usertext_start;
+         address < (unsigned int)&__usertext_end;
+         address += PAGE_SIZE)
+    {
+        unsigned int page = address >> 12;
+        if (page < 1024)
+        {
+            new_table[page] = (address & 0xFFFFF000) | PAGE_FLAGS_USER_RO;
+        }
+    }
+    for (unsigned int address = (unsigned int)&__userrodata_start;
+         address < (unsigned int)&__userrodata_end;
+         address += PAGE_SIZE)
+    {
+        unsigned int page = address >> 12;
+        if (page < 1024)
+        {
+            new_table[page] = (address & 0xFFFFF000) | PAGE_FLAGS_USER_RO;
+        }
+    }
+
     unsigned int stack_page =
         (user_stack_top(index) - TASK_STACK_SIZE) >> 12;
     for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
@@ -427,15 +451,40 @@ static int find_task_slot()
     return -1;
 }
 
+static bool pid_in_use(unsigned int pid)
+{
+    for (int i = 0; i < MAX_TASKS; i++)
+    {
+        if (tasks[i].state != TASK_UNUSED &&
+            tasks[i].state != TASK_DEAD &&
+            tasks[i].pid == pid)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 static unsigned int allocate_pid()
 {
-    if (next_pid == 0)
+    for (unsigned int attempts = 0; attempts < MAX_TASKS + 2; attempts++)
     {
-        return 0;
+        if (next_pid < 2)
+        {
+            next_pid = 2;
+        }
+        unsigned int pid = next_pid;
+        next_pid++;
+        if (next_pid < 2)
+        {
+            next_pid = 2;
+        }
+        if (!pid_in_use(pid))
+        {
+            return pid;
+        }
     }
-    unsigned int pid = next_pid;
-    next_pid++;
-    return pid;
+    return 0;
 }
 
 unsigned int task_create_kernel(const char* name, TaskFunction entry)
@@ -447,8 +496,7 @@ unsigned int task_create_kernel(const char* name, TaskFunction entry)
 
     unsigned int flags = irq_save();
     int slot = find_task_slot();
-    unsigned int pid = allocate_pid();
-    if (slot < 0 || pid == 0)
+    if (slot < 0)
     {
         irq_restore(flags);
         return 0;
@@ -459,25 +507,43 @@ unsigned int task_create_kernel(const char* name, TaskFunction entry)
         irq_restore(flags);
         return 0;
     }
+
+    unsigned int pid = allocate_pid();
+    if (pid == 0)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
     task_reset(slot);
     tasks[slot].pid = pid;
     tasks[slot].ppid = tasks[current_task].pid;
     tasks[slot].name = name;
-    tasks[slot].state = TASK_READY;
     tasks[slot].mode = TASK_MODE_KERNEL;
     tasks[slot].priority = TASK_PRIORITY_NORMAL;
     tasks[slot].entry = entry;
     tasks[slot].saved_esp = create_kernel_context(slot);
+    tasks[slot].state = TASK_READY;
     irq_restore(flags);
     return pid;
 }
 
 unsigned int task_create_user(const char* name, unsigned int entry)
 {
+    if (entry == 0)
+    {
+        return 0;
+    }
+
     unsigned int flags = irq_save();
+    if ((read_cr3() & 0xFFFFF000) != PAGE_DIRECTORY)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
     int slot = find_task_slot();
-    unsigned int pid = allocate_pid();
-    if (slot < 0 || pid == 0 || entry == 0)
+    if (slot < 0)
     {
         irq_restore(flags);
         return 0;
@@ -488,38 +554,33 @@ unsigned int task_create_user(const char* name, unsigned int entry)
         irq_restore(flags);
         return 0;
     }
-    task_reset(slot);
-    tasks[slot].pid = pid;
-    tasks[slot].ppid = tasks[current_task].pid;
-    tasks[slot].name = name;
-    tasks[slot].state = TASK_READY;
-    tasks[slot].mode = TASK_MODE_USER;
-    tasks[slot].priority = TASK_PRIORITY_NORMAL;
-    tasks[slot].user_stack_top = user_stack_top(slot);
-    tasks[slot].entry = (TaskFunction)entry;
-    tasks[slot].saved_esp = create_user_context(slot, entry);
 
-    // Keep the existing fixed virtual addresses for the embedded program.
-    // Address-space creation clones these read-only pages and gives this task
-    // private writable stack frames.
-    for (unsigned int address = (unsigned int)&__usertext_start;
-         address < (unsigned int)&__usertext_end;
-         address += PAGE_SIZE)
-    {
-        page_map_user_readonly(address, address);
-    }
-    for (unsigned int address = (unsigned int)&__userrodata_start;
-         address < (unsigned int)&__userrodata_end;
-         address += PAGE_SIZE)
-    {
-        page_map_user_readonly(address, address);
-    }
+    task_reset(slot);
     if (!create_user_address_space(slot))
     {
         task_reset(slot);
         irq_restore(flags);
         return 0;
     }
+
+    unsigned int pid = allocate_pid();
+    if (pid == 0)
+    {
+        release_user_address_space(tasks[slot]);
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+
+    tasks[slot].pid = pid;
+    tasks[slot].ppid = tasks[current_task].pid;
+    tasks[slot].name = name;
+    tasks[slot].mode = TASK_MODE_USER;
+    tasks[slot].priority = TASK_PRIORITY_NORMAL;
+    tasks[slot].user_stack_top = user_stack_top(slot);
+    tasks[slot].entry = (TaskFunction)entry;
+    tasks[slot].saved_esp = create_user_context(slot, entry);
+    tasks[slot].state = TASK_READY;
     irq_restore(flags);
     return pid;
 }
@@ -532,7 +593,7 @@ void init_tasks()
     }
 
     current_task = 0;
-    next_pid = 1;
+    next_pid = 2;
     worker_counter = 0;
 
     tasks[0].pid = 0;
@@ -546,7 +607,7 @@ void init_tasks()
 
     // PID 1 is a permanent low-priority idle task. It keeps a valid context
     // available when PID 0 sleeps and every ordinary task is blocked or dead.
-    tasks[1].pid = allocate_pid();
+    tasks[1].pid = 1;
     tasks[1].ppid = 0;
     tasks[1].name = "idle";
     tasks[1].state = TASK_READY;
@@ -587,7 +648,7 @@ extern "C" unsigned int timer_interrupt(unsigned int saved_esp)
 bool task_kill(unsigned int pid)
 {
     unsigned int flags = irq_save();
-    if (pid == 0 || pid == tasks[current_task].pid)
+    if (pid <= 1 || pid == tasks[current_task].pid)
     {
         irq_restore(flags);
         return false;

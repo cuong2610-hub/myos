@@ -2,6 +2,7 @@
 #include "sched/task.h"
 #include "mm/paging.h"
 #include "drivers/pit.h"
+#include "drivers/serial.h"
 #include "kernel/config.h"
 
 volatile int user_demo_x = 0;
@@ -15,13 +16,25 @@ void user_demo_put_char(char c)
     int x = user_demo_x;
     int y = user_demo_y;
 
+    if (x < 0 || x >= VGA_WIDTH)
+    {
+        x = 0;
+    }
+    if (y < 0 || y >= VGA_HEIGHT)
+    {
+        y = VGA_HEIGHT - 1;
+    }
+
     if (c == '\n')
     {
+        serial_put_char('\r');
+        serial_put_char('\n');
         x = 0;
         y++;
     }
-    else
+    else if (c >= 0x20 && c <= 0x7E)
     {
+        serial_put_char(c);
         int index = (y * VGA_WIDTH + x) * 2;
         vga[index] = c;
         vga[index + 1] = COLOR_CYAN;
@@ -163,7 +176,7 @@ extern "C" unsigned int dispatch_syscall(unsigned int saved_esp)
 
     if (syscall_number == 4)
     {
-        if (tasks[current_task].pid == 0)
+        if (tasks[current_task].pid <= 1)
         {
             frame[11] = 0xFFFFFFFF;
             return saved_esp;
@@ -176,18 +189,20 @@ extern "C" unsigned int dispatch_syscall(unsigned int saved_esp)
 
     if (syscall_number == 5)
     {
+        frame[11] = 0;
         return schedule_from_current(saved_esp, true);
     }
 
     if (syscall_number == 6)
     {
         unsigned int milliseconds = frame[8];
-        if (milliseconds > MAX_SLEEP_MS)
+        if (tasks[current_task].pid == 1 || milliseconds > MAX_SLEEP_MS)
         {
             frame[11] = 0xFFFFFFFF;
             return saved_esp;
         }
 
+        frame[11] = 0;
         unsigned int sleep_ticks = (milliseconds + 9) / 10;
         if (sleep_ticks == 0)
         {

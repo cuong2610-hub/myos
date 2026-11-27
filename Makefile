@@ -1,11 +1,12 @@
-CXX = g++
-NASM = nasm
-LD = ld
-OBJCOPY = objcopy
-DD = dd
-CAT = cat
-RM = rm
-QEMU = qemu-system-i386
+CXX ?= g++
+NASM ?= nasm
+LD ?= ld
+OBJCOPY ?= objcopy
+DD ?= dd
+CAT ?= cat
+RM ?= rm
+QEMU ?= qemu-system-i386
+QEMU_FLAGS ?= -no-reboot -no-shutdown
 
 # -march=i386 + -mno-sse/-mno-mmx/-mno-80387 keep GCC from emitting FPU/SSE
 # instructions. CR4.OSFXSR is never set, so any SSE op faults (#UD) long
@@ -15,6 +16,7 @@ CXXFLAGS = -m32 \
     -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
     -O2 \
     -Wall -Wextra \
+    -MMD -MP \
     -ffreestanding \
     -fno-pie \
     -fno-stack-protector \
@@ -37,6 +39,7 @@ LDFLAGS = -m i386pe \
 
 SRCS = $(wildcard src/*.cpp) $(wildcard src/*/*.cpp)
 OBJS = $(patsubst src/%.cpp,build/%.o,$(SRCS))
+DEPS = $(OBJS:.o=.d)
 
 all: os-image.bin
 
@@ -75,10 +78,10 @@ os-image.bin: boot.bin kernel.bin
 	@echo "OS image:      $$(wc -c < os-image.bin) bytes"
 
 run: os-image.bin
-	$(QEMU) -drive format=raw,file=os-image.bin -no-reboot -no-shutdown
+	$(QEMU) -drive format=raw,file=os-image.bin $(QEMU_FLAGS)
 
 run-serial: os-image.bin
-	$(QEMU) -drive format=raw,file=os-image.bin -no-reboot -no-shutdown -serial stdio
+	$(QEMU) -drive format=raw,file=os-image.bin $(QEMU_FLAGS) -serial stdio
 
 # Headless boot smoke test: QEMU writes the mirrored COM1 console to serial.log.
 test: test-boot test-shell
@@ -86,7 +89,7 @@ test: test-boot test-shell
 test-boot: os-image.bin
 	@$(RM) -f serial.log
 	@timeout -s KILL 8 $(QEMU) -drive format=raw,file=os-image.bin \
-		-no-reboot -no-shutdown -display none -monitor none \
+		$(QEMU_FLAGS) -display none -monitor none \
 		-serial file:serial.log >/dev/null 2>&1 || true
 	@grep -q "Kernel started successfully" serial.log \
 		&& echo "TEST PASS: kernel booted and reached the shell" \
@@ -94,13 +97,15 @@ test-boot: os-image.bin
 
 # Headless shell test: type a command into COM1 and check the reply.
 test-shell: os-image.bin
-	@bash tools/serial-test.sh
+	@QEMU="$(QEMU)" bash tools/serial-test.sh
 
 debug: os-image.bin
-	$(QEMU) -drive format=raw,file=os-image.bin -no-reboot -no-shutdown -d int,cpu_reset -D qemu.log
+	$(QEMU) -drive format=raw,file=os-image.bin $(QEMU_FLAGS) -d int,cpu_reset -D qemu.log
 
 clean:
 	$(RM) -rf build
-	$(RM) -f *.bin *.o *.pe *.elf *.log
+	$(RM) -f *.bin *.o *.pe *.elf *.log *.d
+
+-include $(DEPS)
 
 .PHONY: all run run-serial test test-boot test-shell debug clean

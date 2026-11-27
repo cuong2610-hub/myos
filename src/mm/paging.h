@@ -19,8 +19,14 @@
 extern volatile bool paging_enabled;
 
 void init_paging();
-void page_map(unsigned int virtual_address, unsigned int physical_address);
-void page_map_user_readonly(unsigned int virtual_address, unsigned int physical_address);
+bool page_map(unsigned int virtual_address, unsigned int physical_address);
+bool page_map_user_readonly(unsigned int virtual_address, unsigned int physical_address);
+bool page_map_replace(
+    unsigned int virtual_address,
+    unsigned int physical_address,
+    unsigned int flags,
+    unsigned int* old_physical
+);
 bool page_is_present(unsigned int virtual_address);
 unsigned int page_get_physical(unsigned int virtual_address);
 unsigned int page_get_flags(unsigned int virtual_address);

@@ -13,10 +13,12 @@
 extern volatile int keyboard_buffer[KEYBOARD_BUFFER_SIZE];
 extern volatile unsigned int keyboard_head;
 extern volatile unsigned int keyboard_tail;
+extern volatile unsigned int keyboard_dropped;
 extern volatile bool shift_pressed;
 extern volatile bool extended_scancode;
 
 void keyboard_push(int key);
 char scancode_to_ascii(unsigned char scancode);
 bool keyboard_available();
+bool keyboard_try_get(int& key);
 int keyboard_get();

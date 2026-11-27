@@ -1,4 +1,5 @@
 #include "kernel/shell.h"
+#include "kernel/selftest.h"
 #include "kernel/syscall.h"
 #include "arch/cpu.h"
 #include "kernel/config.h"
@@ -149,6 +150,14 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
+            "  unmap  Unmap test page\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
             "  ps     Show tasks\n",
             COLOR_WHITE
         );
@@ -175,6 +184,14 @@ void run_command(
             cursor_x,
             cursor_y,
             "  usertest Run Ring 3 syscall demo\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  selftest Run kernel self-tests\n",
             COLOR_WHITE
         );
 
@@ -209,7 +226,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS v2.7\n",
+            "\nMyOS v2.8\n",
             COLOR_CYAN
         );
 
@@ -262,7 +279,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS kernel v2.7\n",
+            "\nMyOS kernel v2.8\n",
             COLOR_CYAN
         );
 
@@ -642,13 +659,14 @@ void run_command(
             return;
         }
 
-        page_map(
-            virtual_address,
-            physical
-        );
-
-        if (!page_is_present(
-                virtual_address))
+        unsigned int old_physical = 0;
+        if (!page_map_replace(
+                virtual_address,
+                physical,
+                PAGE_FLAGS_KERNEL,
+                &old_physical
+            ) ||
+            !page_is_present(virtual_address))
         {
             free_page(physical);
 
@@ -661,6 +679,11 @@ void run_command(
             );
 
             return;
+        }
+
+        if (old_physical != 0)
+        {
+            free_page(old_physical);
         }
 
         print(
@@ -703,6 +726,40 @@ void run_command(
             COLOR_WHITE
         );
 
+        return;
+    }
+
+    if (string_equal(command, "unmap"))
+    {
+        unsigned int virtual_address = 0x40000000;
+        if (!page_is_present(virtual_address))
+        {
+            print(
+                vga,
+                cursor_x,
+                cursor_y,
+                "\nTest address is not mapped.\n",
+                COLOR_YELLOW
+            );
+            return;
+        }
+
+        unsigned int physical = page_get_physical(virtual_address);
+        page_unmap(virtual_address);
+        if (physical != 0)
+        {
+            free_page(physical);
+        }
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "\nUnmapped ",
+            COLOR_GREEN
+        );
+        print_hex(vga, cursor_x, cursor_y, virtual_address, COLOR_WHITE);
+        print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
         return;
     }
 
@@ -937,6 +994,18 @@ void run_command(
             print_number(vga, cursor_x, cursor_y, pid, COLOR_YELLOW);
             print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
         }
+        return;
+    }
+
+    if (string_equal(command, "selftest"))
+    {
+        run_selftest_suite(vga, cursor_x, cursor_y, "all");
+        return;
+    }
+
+    if (string_starts_with(command, "selftest "))
+    {
+        run_selftest_suite(vga, cursor_x, cursor_y, command + 9);
         return;
     }
 

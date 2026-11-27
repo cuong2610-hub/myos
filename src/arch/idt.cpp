@@ -3,6 +3,7 @@
 #include "arch/cpu.h"
 #include "drivers/vga.h"
 #include "drivers/keyboard.h"
+#include "drivers/serial.h"
 #include "sched/task.h"
 
 // ============================================================
@@ -207,6 +208,50 @@ extern "C" unsigned int exception_handler(
 )
 {
     volatile unsigned char* vga = (volatile unsigned char*)0xB8000;
+    unsigned int* frame = (unsigned int*)saved_esp;
+
+    if ((frame[15] & 3) == 3)
+    {
+        serial_write("\r\n=== USER EXCEPTION ===\r\n");
+        serial_write("Vector: ");
+        serial_write_hex(vector);
+        serial_write("  Error Code: ");
+        serial_write_hex(error_code);
+        serial_write("\r\n");
+        if (vector == 14)
+        {
+            unsigned int cr2;
+            asm volatile("mov %%cr2, %0" : "=r"(cr2));
+            serial_write("CR2 (fault addr): ");
+            serial_write_hex(cr2);
+            serial_write("\r\n");
+        }
+        serial_write("EIP: ");
+        serial_write_hex(frame[14]);
+        serial_write("  CS: ");
+        serial_write_hex(frame[15]);
+        serial_write("  EFLAGS: ");
+        serial_write_hex(frame[16]);
+        serial_write("\r\nUser task terminated.\r\n");
+
+        // Show a single-line notice on the bottom VGA row without wiping the shell.
+        const char* notice = "User task faulted and was terminated.";
+        for (int x = 0; x < VGA_WIDTH; x++)
+        {
+            int idx = ((VGA_HEIGHT - 1) * VGA_WIDTH + x) * 2;
+            vga[idx] = ' ';
+            vga[idx + 1] = COLOR_RED;
+        }
+        for (int x = 0; notice[x] != '\0' && x < VGA_WIDTH; x++)
+        {
+            int idx = ((VGA_HEIGHT - 1) * VGA_WIDTH + x) * 2;
+            vga[idx] = (unsigned char)notice[x];
+            vga[idx + 1] = COLOR_RED;
+        }
+
+        return terminate_current_user_task();
+    }
+
     int cursor_x = 0;
     int cursor_y = 0;
 
@@ -223,7 +268,6 @@ extern "C" unsigned int exception_handler(
     print_hex(vga, cursor_x, cursor_y, error_code, COLOR_YELLOW);
     print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
 
-    unsigned int* frame = (unsigned int*)saved_esp;
     if (vector == 14)  // Page Fault
     {
         unsigned int cr2;
@@ -249,12 +293,6 @@ extern "C" unsigned int exception_handler(
     print(vga, cursor_x, cursor_y, "  EFLAGS: ", COLOR_WHITE);
     print_hex(vga, cursor_x, cursor_y, frame[16], COLOR_YELLOW);
     print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
-
-    if ((frame[15] & 3) == 3)
-    {
-        print(vga, cursor_x, cursor_y, "\nUser task terminated.\n", COLOR_RED);
-        return terminate_current_user_task();
-    }
 
     print(vga, cursor_x, cursor_y, "\nSystem halted.\n", COLOR_RED);
 
