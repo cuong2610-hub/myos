@@ -1,0 +1,11 @@
+# Keep shell scripts and build inputs LF so they still run when checked out
+# on a machine with core.autocrlf=true (the default on Windows).
+* text=auto
+.gitattributes text eol=lf
+Makefile text eol=lf
+*.sh   text eol=lf
+*.asm  text eol=lf
+*.nasm text eol=lf
+*.ld   text eol=lf
+*.cpp  text eol=lf
+*.h    text eol=lf
