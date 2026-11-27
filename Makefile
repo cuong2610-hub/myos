@@ -81,7 +81,9 @@ run-serial: os-image.bin
 	$(QEMU) -drive format=raw,file=os-image.bin -no-reboot -no-shutdown -serial stdio
 
 # Headless boot smoke test: QEMU writes the mirrored COM1 console to serial.log.
-test: os-image.bin
+test: test-boot test-shell
+
+test-boot: os-image.bin
 	@$(RM) -f serial.log
 	@timeout -s KILL 8 $(QEMU) -drive format=raw,file=os-image.bin \
 		-no-reboot -no-shutdown -display none -monitor none \
@@ -90,6 +92,10 @@ test: os-image.bin
 		&& echo "TEST PASS: kernel booted and reached the shell" \
 		|| (echo "TEST FAIL: boot marker missing"; cat serial.log; exit 1)
 
+# Headless shell test: type a command into COM1 and check the reply.
+test-shell: os-image.bin
+	@bash tools/serial-test.sh
+
 debug: os-image.bin
 	$(QEMU) -drive format=raw,file=os-image.bin -no-reboot -no-shutdown -d int,cpu_reset -D qemu.log
 
@@ -97,4 +103,4 @@ clean:
 	$(RM) -rf build
 	$(RM) -f *.bin *.o *.pe *.elf *.log
 
-.PHONY: all run run-serial test debug clean
+.PHONY: all run run-serial test test-boot test-shell debug clean

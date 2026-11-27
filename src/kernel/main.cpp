@@ -236,6 +236,34 @@ extern "C" void _start()
             continue;
         }
 
+        // The UART has no IRQ handler, so drain it from the idle loop.
+        // This makes the shell usable from a headless COM1 session.
+        while (serial_has_data())
+        {
+            int serial_key = serial_read_char();
+
+            if (serial_key < 0)
+            {
+                break;
+            }
+
+            if (serial_key == '\r')
+            {
+                serial_key = '\n';
+            }
+            else if (serial_key == 0x7F)
+            {
+                serial_key = '\b';
+            }
+
+            if (serial_key == '\n' ||
+                serial_key == '\b' ||
+                (serial_key >= 32 && serial_key <= 126))
+            {
+                keyboard_push(serial_key);
+            }
+        }
+
         if (!keyboard_available())
         {
             asm volatile("hlt");

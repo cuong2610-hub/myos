@@ -104,4 +104,24 @@ void serial_write_dec(unsigned int value)
     }
 }
 
+bool serial_has_data()
+{
+    if (!serial_ready)
+    {
+        return false;
+    }
+
+    return (inb(SERIAL_PORT + 5) & 0x01) != 0;
+}
+
+int serial_read_char()
+{
+    if (!serial_has_data())
+    {
+        return -1;
+    }
+
+    return (int)inb(SERIAL_PORT);
+}
+
 
