@@ -1,23 +1,24 @@
 #include "sched/task.h"
 #include "mm/paging.h"
 #include "mm/pmm.h"
+#include "mm/user_space.h"
 #include "arch/cpu.h"
 #include "arch/gdt.h"
 #include "drivers/pit.h"
+#include "fs/elf.h"
+#include "fs/vfs.h"
 #include "kernel/config.h"
 
 // ============================================================
-// Preemptive scheduler + context switching
+// Preemptive scheduler, processes and threads
 // ============================================================
-
 
 Task tasks[MAX_TASKS];
 
-// Stacks are statically reserved in the shared, identity-mapped early kernel.
+// Kernel stacks are statically reserved in the shared, identity-mapped
+// kernel image. User stacks live in each process's private address space.
 static unsigned int kernel_stacks[MAX_TASKS][TASK_STACK_WORDS]
     __attribute__((section(".bss")));
-static unsigned int user_stacks[MAX_TASKS][TASK_STACK_WORDS]
-    __attribute__((section(".bss"), aligned(4096)));
 
 int current_task = 0;
 unsigned int next_pid = 1;
@@ -29,187 +30,83 @@ static inline unsigned int kernel_stack_top(int index)
     return (unsigned int)(kernel_stacks[index] + TASK_STACK_WORDS);
 }
 
-static inline unsigned int user_stack_top(int index)
+static void copy_task_name(Task& task, const char* name)
 {
-    return (unsigned int)(user_stacks[index] + TASK_STACK_WORDS);
+    unsigned int i = 0;
+    if (name != 0)
+    {
+        while (i < MAX_TASK_NAME - 1 && name[i] != '\0')
+        {
+            task.name[i] = name[i];
+            i++;
+        }
+    }
+    task.name[i] = '\0';
 }
 
-
-static void discard_unpublished_address_space(
-    unsigned int cr3,
-    unsigned int page_table,
-    const unsigned int* stack_frames
-)
+static void copy_basename(Task& task, const char* path)
 {
-    for (unsigned int i = 0; i < USER_STACK_PAGES; i++)
+    if (path == 0)
     {
-        if (stack_frames[i] != 0)
+        copy_task_name(task, "user");
+        return;
+    }
+
+    unsigned int start = 0;
+    for (unsigned int i = 0; path[i] != '\0'; i++)
+    {
+        if (path[i] == '/')
         {
-            free_page(stack_frames[i]);
+            start = i + 1;
         }
     }
-    if (page_table != 0) free_page(page_table);
-    if (cr3 != 0) free_page(cr3);
+    copy_task_name(task, path + start);
 }
 
-static bool create_user_address_space(int index)
+static void close_task_fds(Task& task)
 {
-    unsigned int flags = irq_save();
-    if (index < 0 || index >= MAX_TASKS ||
-        (read_cr3() & 0xFFFFF000) != PAGE_DIRECTORY)
+    for (unsigned int i = 0; i < MAX_PROCESS_FDS; i++)
     {
-        irq_restore(flags);
-        return false;
-    }
-
-    unsigned int cr3 = alloc_page();
-    unsigned int user_table = alloc_page();
-    unsigned int stack_frames[USER_STACK_PAGES] = {0};
-    if (cr3 == 0 || user_table == 0)
-    {
-        discard_unpublished_address_space(cr3, user_table, stack_frames);
-        irq_restore(flags);
-        return false;
-    }
-
-    for (unsigned int i = 0; i < USER_STACK_PAGES; i++)
-    {
-        stack_frames[i] = alloc_page();
-        if (stack_frames[i] == 0)
+        if (task.fds[i] >= 0)
         {
-            discard_unpublished_address_space(cr3, user_table, stack_frames);
-            irq_restore(flags);
-            return false;
-        }
-        if (!map_page_scratch(stack_frames[i]))
-        {
-            discard_unpublished_address_space(cr3, user_table, stack_frames);
-            irq_restore(flags);
-            return false;
-        }
-        volatile unsigned int* contents =
-            (volatile unsigned int*)PAGE_TABLE_SCRATCH;
-        for (unsigned int word = 0; word < PAGE_SIZE / sizeof(unsigned int); word++)
-        {
-            contents[word] = 0;
-        }
-        unmap_page_scratch();
-    }
-
-    if (!map_page_scratch(cr3))
-    {
-        discard_unpublished_address_space(cr3, user_table, stack_frames);
-        irq_restore(flags);
-        return false;
-    }
-    volatile unsigned int* new_directory =
-        (volatile unsigned int*)PAGE_TABLE_SCRATCH;
-    volatile unsigned int* kernel_directory = page_directory_entries();
-    for (unsigned int i = 0; i < 1023; i++)
-    {
-        new_directory[i] = kernel_directory[i] & ~PAGE_FLAGS_USER;
-    }
-    new_directory[0] = user_table | PAGE_FLAGS_USER_RW;
-    new_directory[1023] = cr3 | PAGE_FLAGS_KERNEL;
-    unmap_page_scratch();
-
-    if (!map_page_scratch(user_table))
-    {
-        discard_unpublished_address_space(cr3, user_table, stack_frames);
-        irq_restore(flags);
-        return false;
-    }
-    volatile unsigned int* new_table =
-        (volatile unsigned int*)PAGE_TABLE_SCRATCH;
-    volatile unsigned int* kernel_table = page_table_entries(0);
-    for (unsigned int i = 0; i < 1024; i++)
-    {
-        new_table[i] = kernel_table[i];
-    }
-
-    for (int task = 0; task < MAX_TASKS; task++)
-    {
-        unsigned int stack_page =
-            (user_stack_top(task) - TASK_STACK_SIZE) >> 12;
-        for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
-        {
-            new_table[stack_page + page] &= ~PAGE_FLAGS_USER;
+            vfs_close(task.fds[i]);
+            task.fds[i] = -1;
         }
     }
-
-    // Grant Ring 3 read-only access to embedded user code and rodata only in
-    // this process's private page table, keeping the kernel page directory
-    // strictly supervisor-only.
-    for (unsigned int address = (unsigned int)&__usertext_start;
-         address < (unsigned int)&__usertext_end;
-         address += PAGE_SIZE)
-    {
-        unsigned int page = address >> 12;
-        if (page < 1024)
-        {
-            new_table[page] = (address & 0xFFFFF000) | PAGE_FLAGS_USER_RO;
-        }
-    }
-    for (unsigned int address = (unsigned int)&__userrodata_start;
-         address < (unsigned int)&__userrodata_end;
-         address += PAGE_SIZE)
-    {
-        unsigned int page = address >> 12;
-        if (page < 1024)
-        {
-            new_table[page] = (address & 0xFFFFF000) | PAGE_FLAGS_USER_RO;
-        }
-    }
-
-    unsigned int stack_page =
-        (user_stack_top(index) - TASK_STACK_SIZE) >> 12;
-    for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
-    {
-        new_table[stack_page + page] =
-            stack_frames[page] | PAGE_FLAGS_USER_RW;
-    }
-    unmap_page_scratch();
-
-    tasks[index].address_space_cr3 = cr3;
-    tasks[index].user_page_table = user_table;
-    for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
-    {
-        tasks[index].user_stack_frames[page] = stack_frames[page];
-    }
-    irq_restore(flags);
-    return true;
 }
 
 static void task_reset(int index)
 {
-    tasks[index].pid = 0;
-    tasks[index].ppid = 0;
-    tasks[index].name = 0;
-    tasks[index].state = TASK_UNUSED;
-    tasks[index].mode = TASK_MODE_KERNEL;
-    tasks[index].priority = TASK_PRIORITY_NORMAL;
-    tasks[index].cpu_ticks = 0;
-    tasks[index].runtime_ms = 0;
-    tasks[index].runs = 0;
-    tasks[index].saved_esp = 0;
-    tasks[index].kernel_stack_top = kernel_stack_top(index);
-    tasks[index].user_stack_top = 0;
-    tasks[index].address_space_cr3 = 0;
-    tasks[index].user_page_table = 0;
-    for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
+    Task& task = tasks[index];
+    task.pid = 0;
+    task.ppid = 0;
+    task.tgid = 0;
+    copy_task_name(task, "");
+    task.state = TASK_UNUSED;
+    task.mode = TASK_MODE_KERNEL;
+    task.is_thread = false;
+    task.priority = TASK_PRIORITY_NORMAL;
+    task.cpu_ticks = 0;
+    task.runtime_ms = 0;
+    task.runs = 0;
+    task.saved_esp = 0;
+    task.kernel_stack_top = kernel_stack_top(index);
+    task.user_stack_top = 0;
+    task.space = 0;
+    task.space_ref_held = false;
+    for (unsigned int i = 0; i < MAX_PROCESS_FDS; i++)
     {
-        tasks[index].user_stack_frames[page] = 0;
+        task.fds[i] = -1;
     }
-    tasks[index].sleep_until = 0;
-    tasks[index].entry = 0;
+    task.exit_code = 0;
+    task.sleep_until = 0;
+    task.entry = 0;
 }
 
 bool task_is_valid(int index)
 {
     return index >= 0 && index < MAX_TASKS;
 }
-
-
 
 static bool task_deadline_reached(unsigned int deadline)
 {
@@ -254,42 +151,65 @@ static int find_next_task()
     return best;
 }
 
-static bool create_user_address_space(int index);
+// ------------------------------------------------------------
+// Resource accounting
+// ------------------------------------------------------------
 
-static bool release_user_address_space(Task& task)
+static void finalize_task_locked(int index)
 {
-    unsigned int cr3 = task.address_space_cr3;
-    if (cr3 == 0)
+    Task& task = tasks[index];
+    if (task.space != 0 && task.space_ref_held)
     {
-        return true;
-    }
-
-    if ((read_cr3() & 0xFFFFF000) == cr3)
-    {
-        return false;
-    }
-
-    for (unsigned int page = 0; page < USER_STACK_PAGES; page++)
-    {
-        if (task.user_stack_frames[page] != 0)
+        task.space_ref_held = false;
+        close_task_fds(task);
+        if (task.space->refs > 0)
         {
-            free_page(task.user_stack_frames[page]);
-            task.user_stack_frames[page] = 0;
+            task.space->refs--;
         }
     }
-    if (task.user_page_table != 0)
+    task.saved_esp = 0;
+    task.entry = 0;
+    task.user_stack_top = 0;
+}
+
+// Destroy address spaces whose last task has gone away. A space cannot be
+// torn down while its CR3 is still loaded, so it waits for the next switch.
+static void reap_spaces_locked()
+{
+    unsigned int active_cr3 = read_cr3() & 0xFFFFF000;
+
+    for (int i = 0; i < MAX_TASKS; i++)
     {
-        free_page(task.user_page_table);
-        task.user_page_table = 0;
+        AddressSpace* space = tasks[i].space;
+        if (space == 0 || space->destroyed ||
+            space->refs != 0 || space->cr3 == active_cr3)
+        {
+            continue;
+        }
+
+        for (int j = 0; j < MAX_TASKS; j++)
+        {
+            if (tasks[j].space == space)
+            {
+                tasks[j].space = 0;
+            }
+        }
+        user_space_destroy(space);
     }
-    free_page(cr3);
-    task.address_space_cr3 = 0;
-    return true;
+}
+
+static void prepare_slot_locked(int slot)
+{
+    if (tasks[slot].state == TASK_DEAD)
+    {
+        finalize_task_locked(slot);
+    }
+    reap_spaces_locked();
+    task_reset(slot);
 }
 
 unsigned int activate_next_task()
 {
-    int previous = current_task;
     int next = find_next_task();
     if (next < 0)
     {
@@ -302,9 +222,9 @@ unsigned int activate_next_task()
     tasks[current_task].state = TASK_RUNNING;
     tasks[current_task].runs++;
     tss.esp0 = tasks[current_task].kernel_stack_top;
-    unsigned int next_cr3 = tasks[current_task].mode == TASK_MODE_USER
-        ? tasks[current_task].address_space_cr3
-        : PAGE_DIRECTORY;
+
+    AddressSpace* space = tasks[current_task].space;
+    unsigned int next_cr3 = space != 0 ? space->cr3 : PAGE_DIRECTORY;
     if (next_cr3 == 0)
     {
         asm volatile("cli");
@@ -315,12 +235,17 @@ unsigned int activate_next_task()
         write_cr3(next_cr3);
     }
 
-    if (previous != next && task_is_valid(previous) &&
-        tasks[previous].state == TASK_DEAD &&
-        tasks[previous].mode == TASK_MODE_USER)
+    // A task that has exited or faulted releases its resources once the CPU
+    // no longer runs on its address space.
+    for (int i = 0; i < MAX_TASKS; i++)
     {
-        release_user_address_space(tasks[previous]);
+        if (i != current_task && tasks[i].state == TASK_DEAD)
+        {
+            finalize_task_locked(i);
+        }
     }
+    reap_spaces_locked();
+
     return tasks[current_task].saved_esp;
 }
 
@@ -333,9 +258,61 @@ unsigned int terminate_current_user_task()
         while (1) { asm volatile("hlt"); }
     }
 
+    AddressSpace* space = tasks[current_task].space;
+    for (int i = 0; i < MAX_TASKS; i++)
+    {
+        if (i != current_task && tasks[i].space == space &&
+            tasks[i].state != TASK_UNUSED && tasks[i].state != TASK_DEAD)
+        {
+            tasks[i].state = TASK_DEAD;
+            tasks[i].exit_code = -1;
+            tasks[i].saved_esp = 0;
+        }
+    }
+
     tasks[current_task].state = TASK_DEAD;
+    tasks[current_task].exit_code = -1;
     tasks[current_task].entry = 0;
     tasks[current_task].saved_esp = 0;
+    return activate_next_task();
+}
+
+unsigned int task_exit_current(int exit_code)
+{
+    // The shell (PID 0) and the idle fallback (PID 1) must never exit.
+    // Kernel worker tasks (PID >= 2) and user processes may exit normally.
+    if (!task_is_valid(current_task) ||
+        (tasks[current_task].mode == TASK_MODE_KERNEL &&
+         tasks[current_task].pid <= 1))
+    {
+        asm volatile("cli");
+        while (1) { asm volatile("hlt"); }
+    }
+
+    Task& current = tasks[current_task];
+
+    // A user process exit tears down every sibling thread in its address
+    // space. Kernel tasks (including the shell and bootstrap tasks) simply
+    // become DEAD so the scheduler can move on.
+    if (current.mode == TASK_MODE_USER && !current.is_thread)
+    {
+        AddressSpace* space = current.space;
+        for (int i = 0; i < MAX_TASKS; i++)
+        {
+            if (i != current_task && tasks[i].space == space &&
+                tasks[i].state != TASK_UNUSED && tasks[i].state != TASK_DEAD)
+            {
+                tasks[i].state = TASK_DEAD;
+                tasks[i].exit_code = exit_code;
+                tasks[i].saved_esp = 0;
+            }
+        }
+    }
+
+    current.state = TASK_DEAD;
+    current.exit_code = exit_code;
+    current.entry = 0;
+    current.saved_esp = 0;
     return activate_next_task();
 }
 
@@ -403,7 +380,7 @@ extern "C" void task_bootstrap()
 // ------------------------------------------------------------
 // Build an artificial interrupt frame for a new task.
 //
-// isr_timer expects, from ESP upward:
+// isr_timer/isr_syscall expect, from ESP upward:
 // GS, FS, ES, DS,
 // EDI, ESI, EBP, old ESP, EBX, EDX, ECX, EAX,
 // EIP, CS, EFLAGS
@@ -411,8 +388,6 @@ extern "C" void task_bootstrap()
 
 static unsigned int create_kernel_context(int index)
 {
-    // isr_timer/isr_syscall restore this exact 15-word prefix with POPs and
-    // IRETD. New kernel tasks begin in task_bootstrap on their own stack.
     unsigned int* frame = kernel_stacks[index] + TASK_STACK_WORDS - 15;
     unsigned int* sp = frame;
     *sp++ = 0x10; *sp++ = 0x10; *sp++ = 0x10; *sp++ = 0x10;
@@ -423,7 +398,11 @@ static unsigned int create_kernel_context(int index)
     return (unsigned int)frame;
 }
 
-static unsigned int create_user_context(int index, unsigned int entry)
+static unsigned int create_user_context(
+    int index,
+    unsigned int entry,
+    unsigned int user_esp
+)
 {
     // Ring 3 frames append user ESP and SS after EFLAGS. IRETD consumes all
     // 17 words and the TSS supplies this task's kernel_stack_top on entry.
@@ -434,7 +413,7 @@ static unsigned int create_user_context(int index, unsigned int entry)
     *sp++ = entry;
     *sp++ = 0x1B;
     *sp++ = 0x202;
-    *sp++ = user_stack_top(index);
+    *sp++ = user_esp;
     *sp++ = 0x23;
     return (unsigned int)frame;
 }
@@ -502,11 +481,7 @@ unsigned int task_create_kernel(const char* name, TaskFunction entry)
         return 0;
     }
 
-    if (!release_user_address_space(tasks[slot]))
-    {
-        irq_restore(flags);
-        return 0;
-    }
+    prepare_slot_locked(slot);
 
     unsigned int pid = allocate_pid();
     if (pid == 0)
@@ -515,10 +490,10 @@ unsigned int task_create_kernel(const char* name, TaskFunction entry)
         return 0;
     }
 
-    task_reset(slot);
     tasks[slot].pid = pid;
     tasks[slot].ppid = tasks[current_task].pid;
-    tasks[slot].name = name;
+    tasks[slot].tgid = pid;
+    copy_task_name(tasks[slot], name);
     tasks[slot].mode = TASK_MODE_KERNEL;
     tasks[slot].priority = TASK_PRIORITY_NORMAL;
     tasks[slot].entry = entry;
@@ -549,15 +524,19 @@ unsigned int task_create_user(const char* name, unsigned int entry)
         return 0;
     }
 
-    if (!release_user_address_space(tasks[slot]))
+    prepare_slot_locked(slot);
+
+    AddressSpace* space = user_space_create(true);
+    if (space == 0)
     {
         irq_restore(flags);
         return 0;
     }
 
-    task_reset(slot);
-    if (!create_user_address_space(slot))
+    unsigned int user_esp = 0;
+    if (!user_space_setup_stack(space, &user_esp, 0))
     {
+        user_space_release(space);
         task_reset(slot);
         irq_restore(flags);
         return 0;
@@ -566,7 +545,7 @@ unsigned int task_create_user(const char* name, unsigned int entry)
     unsigned int pid = allocate_pid();
     if (pid == 0)
     {
-        release_user_address_space(tasks[slot]);
+        user_space_release(space);
         task_reset(slot);
         irq_restore(flags);
         return 0;
@@ -574,12 +553,165 @@ unsigned int task_create_user(const char* name, unsigned int entry)
 
     tasks[slot].pid = pid;
     tasks[slot].ppid = tasks[current_task].pid;
-    tasks[slot].name = name;
+    tasks[slot].tgid = pid;
+    copy_task_name(tasks[slot], name);
     tasks[slot].mode = TASK_MODE_USER;
     tasks[slot].priority = TASK_PRIORITY_NORMAL;
-    tasks[slot].user_stack_top = user_stack_top(slot);
+    tasks[slot].space = space;
+    tasks[slot].space_ref_held = true;
+    tasks[slot].user_stack_top = user_esp;
     tasks[slot].entry = (TaskFunction)entry;
-    tasks[slot].saved_esp = create_user_context(slot, entry);
+    tasks[slot].saved_esp = create_user_context(slot, entry, user_esp);
+    tasks[slot].state = TASK_READY;
+    irq_restore(flags);
+    return pid;
+}
+
+unsigned int task_create_elf(
+    const char* name,
+    const void* image,
+    unsigned int size
+)
+{
+    if (image == 0 || size == 0)
+    {
+        return 0;
+    }
+
+    unsigned int flags = irq_save();
+    if ((read_cr3() & 0xFFFFF000) != PAGE_DIRECTORY)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
+    int slot = find_task_slot();
+    if (slot < 0)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
+    prepare_slot_locked(slot);
+
+    AddressSpace* space = user_space_create(false);
+    if (space == 0)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
+    unsigned int entry = 0;
+    unsigned int image_end = 0;
+    if (!elf_load(space, image, size, &entry, &image_end))
+    {
+        user_space_release(space);
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+
+    unsigned int user_esp = 0;
+    if (!user_space_setup_stack(space, &user_esp, name))
+    {
+        user_space_release(space);
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+
+    unsigned int brk_start = user_align_up(image_end);
+    if (brk_start >= space->brk_limit)
+    {
+        user_space_release(space);
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+    space->brk_start = brk_start;
+    space->brk = brk_start;
+
+    unsigned int pid = allocate_pid();
+    if (pid == 0)
+    {
+        user_space_release(space);
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+
+    tasks[slot].pid = pid;
+    tasks[slot].ppid = tasks[current_task].pid;
+    tasks[slot].tgid = pid;
+    copy_basename(tasks[slot], name);
+    tasks[slot].mode = TASK_MODE_USER;
+    tasks[slot].priority = TASK_PRIORITY_NORMAL;
+    tasks[slot].space = space;
+    tasks[slot].space_ref_held = true;
+    tasks[slot].user_stack_top = user_esp;
+    tasks[slot].entry = (TaskFunction)entry;
+    tasks[slot].saved_esp = create_user_context(slot, entry, user_esp);
+    tasks[slot].state = TASK_READY;
+    irq_restore(flags);
+    return pid;
+}
+
+unsigned int task_create_thread(
+    unsigned int entry,
+    unsigned int user_stack,
+    unsigned int argument
+)
+{
+    (void)argument;
+
+    unsigned int flags = irq_save();
+    if (!task_is_valid(current_task) ||
+        tasks[current_task].mode != TASK_MODE_USER ||
+        tasks[current_task].space == 0)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
+    AddressSpace* space = tasks[current_task].space;
+    if (entry < USER_BASE || entry >= USER_STACK_BOTTOM ||
+        user_stack <= USER_BASE || user_stack > USER_STACK_TOP ||
+        !user_space_is_mapped(space, entry) ||
+        !user_space_is_mapped(space, user_stack - 4))
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
+    int slot = find_task_slot();
+    if (slot < 0)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
+    prepare_slot_locked(slot);
+
+    unsigned int pid = allocate_pid();
+    if (pid == 0)
+    {
+        irq_restore(flags);
+        return 0;
+    }
+
+    tasks[slot].pid = pid;
+    tasks[slot].ppid = tasks[current_task].pid;
+    tasks[slot].tgid = tasks[current_task].tgid;
+    copy_task_name(tasks[slot], tasks[current_task].name);
+    tasks[slot].mode = TASK_MODE_USER;
+    tasks[slot].is_thread = true;
+    tasks[slot].priority = TASK_PRIORITY_NORMAL;
+    tasks[slot].space = space;
+    tasks[slot].space_ref_held = true;
+    user_space_add_ref(space);
+    tasks[slot].user_stack_top = user_stack;
+    tasks[slot].entry = (TaskFunction)entry;
+    tasks[slot].saved_esp = create_user_context(slot, entry, user_stack);
     tasks[slot].state = TASK_READY;
     irq_restore(flags);
     return pid;
@@ -598,7 +730,8 @@ void init_tasks()
 
     tasks[0].pid = 0;
     tasks[0].ppid = 0;
-    tasks[0].name = "kernel";
+    tasks[0].tgid = 0;
+    copy_task_name(tasks[0], "kernel");
     tasks[0].state = TASK_RUNNING;
     tasks[0].mode = TASK_MODE_KERNEL;
     tasks[0].priority = TASK_PRIORITY_NORMAL;
@@ -609,7 +742,8 @@ void init_tasks()
     // available when PID 0 sleeps and every ordinary task is blocked or dead.
     tasks[1].pid = 1;
     tasks[1].ppid = 0;
-    tasks[1].name = "idle";
+    tasks[1].tgid = 1;
+    copy_task_name(tasks[1], "idle");
     tasks[1].state = TASK_READY;
     tasks[1].mode = TASK_MODE_KERNEL;
     tasks[1].priority = TASK_PRIORITY_IDLE;
@@ -648,35 +782,99 @@ extern "C" unsigned int timer_interrupt(unsigned int saved_esp)
 bool task_kill(unsigned int pid)
 {
     unsigned int flags = irq_save();
-    if (pid <= 1 || pid == tasks[current_task].pid)
+    if (pid <= 1)
     {
         irq_restore(flags);
         return false;
     }
 
+    int target = -1;
     for (int i = 2; i < MAX_TASKS; i++)
     {
-        if (tasks[i].pid == pid && tasks[i].state != TASK_UNUSED &&
+        if (tasks[i].pid == pid &&
+            tasks[i].state != TASK_UNUSED &&
             tasks[i].state != TASK_DEAD)
         {
-            if (tasks[i].mode == TASK_MODE_USER &&
-                !release_user_address_space(tasks[i]))
-            {
-                irq_restore(flags);
-                return false;
-            }
-            tasks[i].state = TASK_DEAD;
-            tasks[i].sleep_until = 0;
-            tasks[i].entry = 0;
-            tasks[i].saved_esp = 0;
-            irq_restore(flags);
-            return true;
+            target = i;
+            break;
         }
     }
+    if (target < 0 || target == current_task)
+    {
+        irq_restore(flags);
+        return false;
+    }
+
+    AddressSpace* space = tasks[target].space;
+    if (space != 0)
+    {
+        for (int i = 2; i < MAX_TASKS; i++)
+        {
+            if (tasks[i].space == space &&
+                tasks[i].state != TASK_UNUSED &&
+                tasks[i].state != TASK_DEAD)
+            {
+                tasks[i].state = TASK_DEAD;
+                tasks[i].exit_code = -1;
+                tasks[i].saved_esp = 0;
+                finalize_task_locked(i);
+            }
+        }
+    }
+    else
+    {
+        tasks[target].state = TASK_DEAD;
+        tasks[target].exit_code = -1;
+        tasks[target].saved_esp = 0;
+        finalize_task_locked(target);
+    }
+
+    reap_spaces_locked();
     irq_restore(flags);
-    return false;
+    return true;
 }
 
+bool task_wait(unsigned int pid, int* exit_code, unsigned int timeout_ms)
+{
+    unsigned int elapsed = 0;
+
+    while (1)
+    {
+        bool found = false;
+        bool dead = false;
+        int code = -1;
+
+        unsigned int flags = irq_save();
+        for (int i = 2; i < MAX_TASKS; i++)
+        {
+            if (tasks[i].pid == pid && tasks[i].state != TASK_UNUSED)
+            {
+                found = true;
+                if (tasks[i].state == TASK_DEAD)
+                {
+                    dead = true;
+                    code = tasks[i].exit_code;
+                }
+                break;
+            }
+        }
+        irq_restore(flags);
+
+        if (!found || dead)
+        {
+            if (exit_code != 0) *exit_code = code;
+            return true;
+        }
+
+        if (elapsed >= timeout_ms)
+        {
+            return false;
+        }
+
+        task_sleep(10);
+        elapsed += 10;
+    }
+}
 
 void task_yield()
 {
@@ -694,5 +892,3 @@ void task_sleep(unsigned int milliseconds)
         : "memory", "cc"
     );
 }
-
-

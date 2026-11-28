@@ -14,6 +14,7 @@
 #include "fs/ustar.h"
 #include "fs/vfs.h"
 #include "fs/initrd.h"
+#include "fs/elf.h"
 
 static volatile unsigned int st_worker_a_count = 0;
 static volatile unsigned int st_worker_b_count = 0;
@@ -402,8 +403,6 @@ static bool test_scheduler()
 static bool test_user_mode()
 {
     unsigned int free_before = free_memory_pages;
-    user_demo_x = 0;
-    user_demo_y = 20;
 
     unsigned int pid_ok = task_create_user("r3test", (unsigned int)user_selftest_program);
     if (pid_ok <= 1 || !wait_for_pid_dead(pid_ok, 1000))
@@ -435,6 +434,166 @@ static bool test_user_mode()
         {
             return false;
         }
+    }
+    task_sleep(20);
+
+    return free_memory_pages == free_before;
+}
+
+static bool st_read_program(
+    const char* path,
+    unsigned char** out_image,
+    unsigned int* out_size
+)
+{
+    VfsStat st;
+    if (!vfs_stat(path, &st) || st.type != VFS_NODE_FILE ||
+        st.size == 0 || st.size > 262144U)
+    {
+        return false;
+    }
+
+    unsigned char* image = (unsigned char*)kmalloc(st.size);
+    if (image == 0)
+    {
+        return false;
+    }
+
+    int handle = vfs_open(path);
+    if (handle < 0)
+    {
+        kfree(image);
+        return false;
+    }
+
+    unsigned int total = 0;
+    while (total < st.size)
+    {
+        int chunk = vfs_read(handle, image + total, st.size - total);
+        if (chunk <= 0)
+        {
+            break;
+        }
+        total += (unsigned int)chunk;
+    }
+    vfs_close(handle);
+
+    if (total != st.size)
+    {
+        kfree(image);
+        return false;
+    }
+
+    *out_image = image;
+    *out_size = total;
+    return true;
+}
+
+static bool test_elf_loader()
+{
+    unsigned int free_before = free_memory_pages;
+
+    unsigned char* image = 0;
+    unsigned int size = 0;
+    if (!st_read_program("/bin/hello", &image, &size))
+    {
+        return false;
+    }
+
+    unsigned int entry = 0;
+    unsigned int image_end = 0;
+    if (!elf_inspect(image, size, &entry, &image_end) ||
+        entry < USER_BASE || image_end <= USER_BASE)
+    {
+        kfree(image);
+        return false;
+    }
+
+    // Load into a throwaway address space and verify the entry mapping.
+    AddressSpace* space = user_space_create(false);
+    if (space == 0)
+    {
+        kfree(image);
+        return false;
+    }
+    bool loaded = elf_load(space, image, size, &entry, &image_end) &&
+        user_space_is_mapped(space, entry);
+    user_space_release(space);
+
+    // Corrupt magic must be rejected.
+    unsigned char saved = image[0];
+    image[0] = 'X';
+    bool bad_rejected = !elf_inspect(image, size, 0, 0);
+    image[0] = saved;
+
+    // Truncated image must be rejected.
+    bool truncated_rejected = !elf_inspect(image, 16, 0, 0);
+
+    kfree(image);
+
+    if (!loaded || !bad_rejected || !truncated_rejected ||
+        free_memory_pages != free_before)
+    {
+        return false;
+    }
+
+    // Execute the real program from /bin and verify its exit status.
+    if (!st_read_program("/bin/hello", &image, &size))
+    {
+        return false;
+    }
+    unsigned int pid = task_create_elf("/bin/hello", image, size);
+    kfree(image);
+    if (pid <= 1)
+    {
+        return false;
+    }
+
+    int code = -1;
+    if (!task_wait(pid, &code, 3000) || code != 0)
+    {
+        return false;
+    }
+    task_sleep(20);
+
+    // An ELF process that faults must die without leaking its address space.
+    if (!st_read_program("/bin/fault", &image, &size))
+    {
+        return false;
+    }
+    pid = task_create_elf("/bin/fault", image, size);
+    kfree(image);
+    if (pid <= 1 || !task_wait(pid, &code, 3000) || code != -1)
+    {
+        return false;
+    }
+    task_sleep(20);
+
+    return free_memory_pages == free_before;
+}
+
+static bool test_threads()
+{
+    unsigned int free_before = free_memory_pages;
+
+    unsigned char* image = 0;
+    unsigned int size = 0;
+    if (!st_read_program("/bin/thread", &image, &size))
+    {
+        return false;
+    }
+
+    unsigned int pid = task_create_elf("/bin/thread", image, size);
+    kfree(image);
+    if (pid <= 1)
+    {
+        return false;
+    }
+
+    int code = -1;
+    if (!task_wait(pid, &code, 3000) || code != 0)
+    {
+        return false;
     }
     task_sleep(20);
 
@@ -921,8 +1080,24 @@ static bool test_vfs()
     }
 
     int bin_count = vfs_readdir("/bin/", entries, 16);
-    if (bin_count != 1 || !string_equal(entries[0].name, "hello") ||
-        entries[0].type != VFS_NODE_FILE)
+    if (bin_count < 3)
+    {
+        return false;
+    }
+    bool saw_hello_bin = false;
+    bool saw_thread_bin = false;
+    bool saw_fault_bin = false;
+    for (int i = 0; i < bin_count; i++)
+    {
+        if (entries[i].type != VFS_NODE_FILE)
+        {
+            return false;
+        }
+        if (string_equal(entries[i].name, "hello")) saw_hello_bin = true;
+        if (string_equal(entries[i].name, "thread")) saw_thread_bin = true;
+        if (string_equal(entries[i].name, "fault")) saw_fault_bin = true;
+    }
+    if (!saw_hello_bin || !saw_thread_bin || !saw_fault_bin)
     {
         return false;
     }
@@ -1034,17 +1209,19 @@ bool run_selftest_suite(
     bool run_mem = run_all || string_equal(target, "mem");
     bool run_sched = run_all || string_equal(target, "sched");
     bool run_user = run_all || string_equal(target, "user");
+    bool run_elf = run_all || string_equal(target, "elf");
     bool run_input = run_all || string_equal(target, "input");
     bool run_fs = run_all || string_equal(target, "fs");
 
-    if (!run_mem && !run_sched && !run_user && !run_input && !run_fs)
+    if (!run_mem && !run_sched && !run_user && !run_elf &&
+        !run_input && !run_fs)
     {
         print(vga, cursor_x, cursor_y,
-              "\nUsage: selftest [all|mem|sched|user|input|fs]\n", COLOR_RED);
+              "\nUsage: selftest [all|mem|sched|user|elf|input|fs]\n", COLOR_RED);
         return false;
     }
 
-    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.1 self-tests...\n", COLOR_CYAN);
+    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.2 self-tests...\n", COLOR_CYAN);
 
     bool all_ok = true;
 
@@ -1071,6 +1248,15 @@ bool run_selftest_suite(
         bool user_ok = test_user_mode();
         st_report(vga, cursor_x, cursor_y, "RING3", user_ok);
         all_ok = all_ok && user_ok;
+    }
+
+    if (run_elf)
+    {
+        bool elf_ok = test_elf_loader();
+        st_report(vga, cursor_x, cursor_y, "ELF", elf_ok);
+        bool thread_ok = test_threads();
+        st_report(vga, cursor_x, cursor_y, "THREAD", thread_ok);
+        all_ok = all_ok && elf_ok && thread_ok;
     }
 
     if (run_input)

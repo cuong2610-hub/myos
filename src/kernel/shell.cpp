@@ -203,6 +203,117 @@ static void shell_cmd_cat(
     vfs_close(handle);
 }
 
+static void shell_cmd_exec(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    const char* raw_path,
+    bool wait_for_exit
+)
+{
+    char path[VFS_MAX_PATH];
+    if (!resolve_shell_path(raw_path, path, VFS_MAX_PATH))
+    {
+        print(vga, cursor_x, cursor_y,
+              "\nUsage: exec <path>\n", COLOR_RED);
+        return;
+    }
+
+    VfsStat st;
+    if (!vfs_stat(path, &st) || st.type != VFS_NODE_FILE)
+    {
+        print(vga, cursor_x, cursor_y, "\nexec: '", COLOR_RED);
+        print(vga, cursor_x, cursor_y, path, COLOR_RED);
+        print(vga, cursor_x, cursor_y, "': no such executable\n", COLOR_RED);
+        return;
+    }
+    if (st.size == 0 || st.size > 262144U)
+    {
+        print(vga, cursor_x, cursor_y,
+              "\nexec: invalid executable size\n", COLOR_RED);
+        return;
+    }
+
+    unsigned char* image = (unsigned char*)kmalloc(st.size);
+    if (image == 0)
+    {
+        print(vga, cursor_x, cursor_y,
+              "\nexec: out of memory\n", COLOR_RED);
+        return;
+    }
+
+    int handle = vfs_open(path);
+    if (handle < 0)
+    {
+        kfree(image);
+        print(vga, cursor_x, cursor_y,
+              "\nexec: cannot open executable\n", COLOR_RED);
+        return;
+    }
+
+    unsigned int total = 0;
+    while (total < st.size)
+    {
+        int chunk = vfs_read(handle, image + total, st.size - total);
+        if (chunk <= 0)
+        {
+            break;
+        }
+        total += (unsigned int)chunk;
+    }
+    vfs_close(handle);
+
+    if (total != st.size)
+    {
+        kfree(image);
+        print(vga, cursor_x, cursor_y,
+              "\nexec: short read\n", COLOR_RED);
+        return;
+    }
+
+    unsigned int pid = task_create_elf(path, image, total);
+    kfree(image);
+
+    if (pid == 0)
+    {
+        print(vga, cursor_x, cursor_y,
+              "\nexec: not a valid ELF32 executable\n", COLOR_RED);
+        return;
+    }
+
+    print(vga, cursor_x, cursor_y, "\nStarted PID ", COLOR_GREEN);
+    print_number(vga, cursor_x, cursor_y, pid, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, ": ", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, path, COLOR_CYAN);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+    if (wait_for_exit)
+    {
+        int code = 0;
+        if (task_wait(pid, &code, 5000))
+        {
+            print(vga, cursor_x, cursor_y, "[exit ", COLOR_GREEN);
+            if (code < 0)
+            {
+                put_char(vga, cursor_x, cursor_y, '-', COLOR_YELLOW);
+                print_number(vga, cursor_x, cursor_y,
+                             (unsigned int)(-code), COLOR_YELLOW);
+            }
+            else
+            {
+                print_number(vga, cursor_x, cursor_y,
+                             (unsigned int)code, COLOR_YELLOW);
+            }
+            print(vga, cursor_x, cursor_y, "]\n", COLOR_GREEN);
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y,
+                  "[timeout waiting for process]\n", COLOR_RED);
+        }
+    }
+}
+
 static void shell_cmd_fsinfo(
     volatile unsigned char* vga,
     int& cursor_x,
@@ -434,7 +545,31 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "  usertest Run Ring 3 syscall demo\n",
+            "  usertest Run embedded Ring 3 demo\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  exec <f> Run an ELF32 program and wait\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  spawn <f> Run an ELF32 program in background\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  wait <n> Wait for a PID to exit\n",
             COLOR_WHITE
         );
 
@@ -501,7 +636,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS v2.9.1\n",
+            "\nMyOS v2.9.2\n",
             COLOR_CYAN
         );
 
@@ -553,6 +688,14 @@ void run_command(
             COLOR_WHITE
         );
 
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "ELF32 loader + Ring 3 userland + threads enabled.\n",
+            COLOR_WHITE
+        );
+
         return;
     }
 
@@ -562,7 +705,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS kernel v2.9.1\n",
+            "\nMyOS kernel v2.9.2\n",
             COLOR_CYAN
         );
 
@@ -1063,6 +1206,50 @@ void run_command(
         return;
     }
 
+    if (string_starts_with(command, "exec "))
+    {
+        shell_cmd_exec(vga, cursor_x, cursor_y, command + 5, true);
+        return;
+    }
+
+    if (string_starts_with(command, "spawn "))
+    {
+        shell_cmd_exec(vga, cursor_x, cursor_y, command + 6, false);
+        return;
+    }
+
+    if (string_starts_with(command, "run /"))
+    {
+        shell_cmd_exec(vga, cursor_x, cursor_y, command + 4, true);
+        return;
+    }
+
+    if (string_starts_with(command, "wait "))
+    {
+        unsigned int pid = 0;
+        if (!parse_decimal_argument(command, "wait ", pid))
+        {
+            print(vga, cursor_x, cursor_y,
+                  "\nUsage: wait <pid>\n", COLOR_RED);
+            return;
+        }
+        int code = 0;
+        if (task_wait(pid, &code, 5000))
+        {
+            print(vga, cursor_x, cursor_y, "\nPID ", COLOR_GREEN);
+            print_number(vga, cursor_x, cursor_y, pid, COLOR_YELLOW);
+            print(vga, cursor_x, cursor_y, " exited with ", COLOR_WHITE);
+            print_number(vga, cursor_x, cursor_y, (unsigned int)code, COLOR_YELLOW);
+            print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y,
+                  "\nTimed out waiting for PID.\n", COLOR_RED);
+        }
+        return;
+    }
+
     if (string_starts_with(command, "kill "))
     {
         unsigned int pid = 0;
@@ -1270,8 +1457,6 @@ void run_command(
         }
         else
         {
-            user_demo_x = 0;
-            user_demo_y = 20;
             print(vga, cursor_x, cursor_y,
                   "\nRing 3 task scheduled, PID ", COLOR_GREEN);
             print_number(vga, cursor_x, cursor_y, pid, COLOR_YELLOW);

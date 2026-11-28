@@ -437,12 +437,27 @@ void sync_shared_kernel_pde(
     unsigned int user_entry = (entry == 0) ? 0 : (entry & ~PAGE_FLAGS_USER);
     for (int i = 0; i < MAX_TASKS; i++)
     {
-        unsigned int cr3 = tasks[i].address_space_cr3;
-        if (cr3 == 0)
+        AddressSpace* space = tasks[i].space;
+        if (space == 0 || space->destroyed || space->cr3 == 0)
         {
             continue;
         }
-        if (!map_page_scratch(cr3))
+
+        bool seen = false;
+        for (int j = 0; j < i; j++)
+        {
+            if (tasks[j].space == space)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (seen)
+        {
+            continue;
+        }
+
+        if (!map_page_scratch(space->cr3))
         {
             asm volatile("cli");
             while (1) { asm volatile("hlt"); }

@@ -1,8 +1,8 @@
-# MyOS (v2.9.1)
+# MyOS (v2.9.2)
 
 A freestanding 32-bit x86 Protected Mode operating system kernel written in C++ and NASM assembly, built for QEMU and MSYS2 UCRT64.
 
-MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected Mode and includes an E820-backed physical memory manager, 2-level paging with recursive mapping, a page-granular kernel heap, a preemptive priority round-robin scheduler, Ring 3 user-mode isolation with `INT 0x80` system calls, PS/2 keyboard & mouse drivers, a COM1 serial console, and a read-only USTAR `initrd` mounted via a Virtual File System (VFS).
+MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected Mode and includes an E820-backed physical memory manager, 2-level paging with recursive mapping, a page-granular kernel heap, a preemptive priority round-robin scheduler, Ring 3 user-mode isolation with `INT 0x80` system calls, an ELF32 executable loader that runs standalone programs from `/bin`, process and thread management, PS/2 keyboard & mouse drivers, a COM1 serial console, and a read-only USTAR `initrd` mounted via a Virtual File System (VFS).
 
 ---
 
@@ -25,10 +25,14 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
   - **PMM**: 128 KiB bitmap (`__memory_bitmap_start`, linker-asserted not to overlap the early stack at `0x00088000`) managing 4 KiB physical pages from `0x00200000` upward using BIOS E820 ranges (reserved ranges take precedence).
   - **Paging**: 2-level 32-bit paging with `CR0.PG` and `CR0.WP` enabled. Identity-maps `0..16 MiB` as supervisor-only, maps `16..20 MiB` via a dedicated heap page table, and reserves PDE 1023 (`0xFFC00000` / `0xFFFFF000`) for recursive access. `page_map()` refuses silent overwrites, `page_map_replace()` returns displaced frames, and `page_unmap()` reclaims empty dynamic page tables (`PDE >= 5`).
   - **Kernel Heap**: First-fit page-granular allocator (`kmalloc` / `kfree`) managing the 1023-page virtual window `[0x01000000, 0x013FF000)` with automatic coalescing and pointer/metadata validation.
-- **Multitasking, Ring 3 & Syscalls (`src/sched/`, `src/kernel/syscall.cpp`, `src/user/`)**
-  - Preemptive priority round-robin scheduler for up to 16 concurrent tasks (`8 KiB` stacks). `PID 0` is the kernel shell; `PID 1` is the permanent low-priority idle task.
-  - Per-process Ring 3 page directories with private PDE 0 page tables, read-only mappings for `.usertext` / `.userrodata`, and private zeroed read-write user stacks (`2` pages). User-mode faults terminate only the offending Ring 3 task and reclaim its resources.
-  - `INT 0x80` system call ABI (`EAX` = syscall number, `EBX` = argument 1, `EAX` = return value) with per-byte user pointer validation across `0x00010000..0x00FFFFFF`.
+- **Multitasking, Ring 3 & Syscalls (`src/sched/`, `src/kernel/syscall.cpp`, `src/user/`, `userland/`)**
+  - Preemptive priority round-robin scheduler for up to 16 concurrent tasks (`8 KiB` kernel stacks). `PID 0` is the kernel shell; `PID 1` is the permanent low-priority idle task.
+  - Processes own an `AddressSpace` (private `CR3`, refcounted across threads). Threads share their process address space, PID group (`tgid`), and file descriptors.
+  - **User memory isolation**: the kernel page directory is cloned for every process, but the user window `0x02000000..0x03FFFFFF` is backed by private page tables. User stacks live at `0x03F00000..0x04000000`; kernel mappings stay supervisor-only.
+  - **ELF32 loader** (`src/fs/elf.cpp`): validates the ELF header and program headers, loads `PT_LOAD` segments into the private address space, applies segment flags, and rejects truncated or malformed images.
+  - **Standalone userland** (`userland/`): programs are compiled and linked as position-absolute PE images at `0x02000000`, flattened with `objcopy -O binary`, and wrapped into ELF32 `ET_EXEC` by `tools/elfwrap.cpp`. `make` stages them into `build/initrd/bin/` and packs them into `initrd.tar`.
+  - `INT 0x80` system call ABI (`EAX` = number, `EBX`/`ECX`/`EDX` = arguments, `EAX` = result) with per-page user pointer validation across the current process's page tables.
+  - Process exit, fault isolation, and resource reclamation: dead tasks release file descriptors, thread references, and private page tables; address spaces are destroyed only after the last reference and once their `CR3` is no longer loaded.
 - **Initrd & Virtual File System (`src/fs/`, `initrd/`)**
   - `VFS` layer supporting up to 4 mount points and 16 open file handles (`vfs_open`, `vfs_read`, `vfs_close`, `vfs_seek`, `vfs_readdir`, `vfs_stat`).
   - Read-only `USTAR` parser validating `ustar` headers, checksums, octal fields, and rejecting malformed sizes or `..` path traversal.
@@ -53,6 +57,8 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
 | `0x00200000+` | PMM-managed physical RAM (`MEMORY_START`) |
 | `0x01000000` – `0x013FEFFF` | Kernel heap virtual window (`1,023` pages) |
 | `0x013FF000` | Scratch page mapping window (`PAGE_TABLE_SCRATCH`) |
+| `0x02000000` – `0x03FFFFFF` | Per-process user program window (private PDE 8..15) |
+| `0x03F00000` – `0x03FFFFFF` | Per-process user stack (8 pages, top at `0x04000000`) |
 | `0xFFC00000` – `0xFFFFFFFF` | Recursive page-table mapping (`0xFFFFF000` = page directory) |
 
 ---
@@ -70,17 +76,25 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
 ├── initrd/                    # Files packed into initrd.tar (USTAR) and mounted at /
 │   ├── hello.txt
 │   ├── readme.txt
-│   └── bin/hello
+│   └── bin/                   # Staged ELF32 executables (hello, thread, fault)
+├── userland/                  # Standalone Ring 3 programs + CRT/linker script
+│   ├── crt0.asm
+│   ├── user.ld
+│   ├── userlib.h / userlib.cpp
+│   ├── hello.cpp
+│   ├── thread.cpp
+│   └── fault.cpp
 ├── tools/
+│   ├── elfwrap.cpp            # Flat binary -> ELF32 ET_EXEC wrapper
 │   └── serial-test.sh         # Headless COM1 TCP automated shell & self-test runner
 └── src/
     ├── arch/                  # GDT/TSS, IDT + 8259 PIC, port I/O & CPU/IRQ helpers
     ├── drivers/               # VGA scrollback console, COM1 serial, PS/2 keyboard & mouse, PIT
-    ├── fs/                    # USTAR parser, VFS layer, initrd boot verification & mount
-    ├── kernel/                # _start entry, shell, INT 0x80 syscall dispatch, selftests
+    ├── fs/                    # USTAR parser, VFS layer, ELF32 loader, initrd mount
+    ├── kernel/                # _start entry, shell, console, syscall dispatch, selftests
     ├── lib/                   # Freestanding string & argument parsing helpers
-    ├── mm/                    # Physical bitmap allocator, 2-level paging, kernel heap
-    ├── sched/                 # Preemptive scheduler, kernel & Ring 3 task lifecycle
+    ├── mm/                    # PMM, paging, kernel heap, user address spaces
+    ├── sched/                 # Preemptive scheduler, processes, threads, lifecycle
     └── user/                  # Embedded Ring 3 demo & Ring 3 self-test programs
 ```
 
@@ -106,7 +120,7 @@ Standard Unix utilities (`bash`, `tar`, `dd`, `cat`, `rm`, `grep`, `timeout`) ar
 ## Build, Run & Test
 
 ```bash
-make              # Build boot.bin, stage2.bin, kernel.bin, initrd.tar -> os-image.bin
+make              # Build userland ELFs, boot/stage2/kernel, initrd.tar -> os-image.bin
 make run          # Boot os-image.bin in QEMU with a VGA window
 make run-serial   # Boot in QEMU with COM1 attached to stdio
 make test         # Run both test-boot and test-shell
@@ -130,7 +144,7 @@ make test QEMU=/path/to/qemu-system-i386
 | :--- | :--- | :--- |
 | **General** | `help` | List available commands |
 | | `clear`, `cls` | Clear the VGA screen |
-| | `about`, `ver` | Display OS and kernel version (`MyOS v2.9.1`) |
+| | `about`, `ver` | Display OS and kernel version (`MyOS v2.9.2`) |
 | | `ticks`, `uptime` | Show PIT tick count (`100 Hz`) and uptime in seconds |
 | | `mouse` | Show PS/2 mouse presence, coordinates, wheel, and buttons |
 | | `echo <text>` | Print text to the console |
@@ -145,6 +159,9 @@ make test QEMU=/path/to/qemu-system-i386
 | | `sleep <ms>` | Sleep the shell task for `<ms>` milliseconds |
 | | `yield` | Voluntarily yield the CPU to the scheduler |
 | | `usertest` | Launch the embedded Ring 3 syscall demo (`user_program`) |
+| | `exec <path>` | Load an ELF32 program from the VFS, run it in Ring 3, and wait for exit |
+| | `spawn <path>` | Load and run an ELF32 program in the background (use `wait <pid>` to reap) |
+| | `wait <pid>` | Wait for a PID to exit and print its exit status |
 | **Filesystem** | `ls [dir]` | List directory entries in the VFS (defaults to `/`) |
 | | `cat <file>` | Print contents of a file from the VFS |
 | | `fsinfo` | Display `initrd` boot metadata, VFS mounts, and open handle count |
@@ -155,6 +172,7 @@ make test QEMU=/path/to/qemu-system-i386
 - `mem`: `PMM`, `HEAP`, `PAGING`
 - `sched`: `SCHEDULER`
 - `user`: `RING3` (syscall pointer validation + Ring 3 `#PF` fault isolation)
+- `elf`: `ELF` (loader validation, execution, and fault cleanup) and `THREAD` (shared address-space threads)
 - `input`: `INPUT_IRQ`
 - `fs`: `USTAR`, `VFS`, `INITRD`
 
@@ -162,22 +180,32 @@ make test QEMU=/path/to/qemu-system-i386
 
 ## `INT 0x80` System Calls
 
-| `EAX` | Name | `EBX` Argument | Return (`EAX`) |
+| `EAX` | Name | Arguments (`EBX`, `ECX`, `EDX`) | Return (`EAX`) |
 | :---: | :--- | :--- | :--- |
-| `1` | `putchar` | Character (`char`) | `0` |
+| `1` | `putchar` | `char` | `0` |
 | `2` | `print` | Null-terminated user string pointer (max `256` bytes) | `0` on success, `0xFFFFFFFF` on invalid pointer |
-| `3` | `getpid` | — | Current task PID |
-| `4` | `exit` | — | Does not return (forbidden for `PID <= 1`) |
+| `3` | `getpid` | — | Current process PID |
+| `4` | `exit` | Exit code | Does not return (forbidden for `PID 0`/`1`) |
 | `5` | `yield` | — | `0` |
 | `6` | `sleep` | Duration in milliseconds (`0..2147483640`) | `0` on success, `0xFFFFFFFF` if invalid or `PID 1` |
+| `7` | `getppid` | — | Parent PID |
+| `8` | `gettid` | — | Current thread ID (PID) |
+| `9` | `write` | `fd`, buffer, count (`fd` 1 or 2) | Bytes written, `0xFFFFFFFF` on error |
+| `10` | `read` | `fd`, buffer, count (`fd` 0 = keyboard, `>= 3` = VFS) | Bytes read, `0xFFFFFFFF` on error |
+| `11` | `brk` | New break address (`0` = query) | Current break, `0xFFFFFFFF` on failure |
+| `12` | `open` | Path, flags | File descriptor (`>= 3`), `0xFFFFFFFF` on error |
+| `13` | `close` | File descriptor | `0`, `0xFFFFFFFF` on error |
+| `14` | `lseek` | File descriptor, offset | New offset, `0xFFFFFFFF` on error |
+| `15` | `thread_create` | Entry address, user stack top | New thread PID, `0` on error |
+| `16` | `ticks` | — | Current PIT tick count |
 
 ---
 
 ## Known Limitations
 
+- **Static ELF32 userland**: Programs are single-segment `ET_EXEC` images linked at `0x02000000` with no dynamic linker, shared libraries, or `elf_i386` runtime support. Userland is built as a PE image and wrapped into ELF32 at build time.
 - **Read-only RAM filesystem**: Only the `USTAR` `initrd` is supported; there is no persistent disk driver (ATA/AHCI/NVMe) or writable filesystem yet.
 - **Image size bounds**: `initrd.tar` is capped at `983,040` bytes (`0x00110000..0x00200000`), and the kernel plus `.bss` and the 128 KiB PMM bitmap must fit below `0x00088000`.
-- **Embedded user programs**: Ring 3 programs reside in `.usertext` / `.userrodata` inside the kernel binary; ELF loading from `initrd` is not yet implemented.
 - **Page-granular heap**: `kmalloc()` allocates whole 4 KiB pages within a 1023-page (~4 MiB) virtual window.
 - **Static task slots & uniprocessor**: Maximum of 16 concurrent tasks; single-core x86 only (8259 PIC, no APIC/SMP).
 - **No FPU/SSE**: Built with `-mno-sse -mno-sse2 -mno-mmx -mno-80387`.

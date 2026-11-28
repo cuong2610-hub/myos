@@ -14,6 +14,7 @@
 #include "fs/initrd.h"
 #include "fs/vfs.h"
 #include "kernel/shell.h"
+#include "kernel/console.h"
 
 // ============================================================
 // Kernel entry
@@ -24,8 +25,8 @@ extern "C" void _start()
     volatile unsigned char* vga =
         (volatile unsigned char*)0xB8000;
 
-    int cursor_x = 0;
-    int cursor_y = 0;
+    int& cursor_x = console_cursor_x;
+    int& cursor_y = console_cursor_y;
 
     asm volatile("cli");
 
@@ -74,7 +75,7 @@ extern "C" void _start()
         vga,
         cursor_x,
         cursor_y,
-        "              MyOS v2.9.1\n",
+        "              MyOS v2.9.2\n",
         COLOR_GREEN
     );
     print(

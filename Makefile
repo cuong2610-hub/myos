@@ -40,7 +40,15 @@ LDFLAGS = -m i386pe \
 
 STAGE2_SECTORS = 4
 INITRD_DIR = initrd
+INITRD_STAGE = build/initrd
 INITRD_MAX_BYTES = 983040
+
+USER_BASE = 0x02000000
+USER_PROGRAMS = hello thread fault
+USERLAND_CXXFLAGS = $(CXXFLAGS) -Iuserland
+USERLAND_PES = $(addprefix build/userland/,$(addsuffix .pe,$(USER_PROGRAMS)))
+USERLAND_ELFS = $(addprefix build/userland/,$(addsuffix .elf,$(USER_PROGRAMS)))
+ELFWRAP = build/tools/elfwrap.exe
 
 SRCS = $(wildcard src/*.cpp) $(wildcard src/*/*.cpp)
 OBJS = $(patsubst src/%.cpp,build/%.o,$(SRCS))
@@ -67,9 +75,46 @@ kernel.bin: kernel.pe
 		$(DD) if=/dev/zero bs=1 count=$$PAD >> kernel.bin 2>/dev/null; \
 	fi
 
-initrd.tar: $(INITRD_DEPS)
+build/userland/crt0.o: userland/crt0.asm
+	@mkdir -p $(@D)
+	$(NASM) -f win32 $< -o $@
+
+build/userland/%.o: userland/%.cpp userland/userlib.h
+	@mkdir -p $(@D)
+	$(CXX) $(USERLAND_CXXFLAGS) -c $< -o $@
+
+build/userland/%.pe: build/userland/crt0.o build/userland/%.o build/userland/userlib.o userland/user.ld
+	$(LD) -m i386pe --image-base $(USER_BASE) -T userland/user.ld \
+		--entry=_start -o $@ \
+		build/userland/crt0.o build/userland/$*.o build/userland/userlib.o
+
+build/userland/%.bin: build/userland/%.pe
+	$(OBJCOPY) -O binary $< $@
+
+$(ELFWRAP): tools/elfwrap.cpp
+	@mkdir -p $(@D)
+	$(CXX) -O2 -std=c++17 $< -o $@
+
+build/userland/%.elf: build/userland/%.bin $(ELFWRAP)
+	@entry=$$(nm build/userland/$*.pe | awk '$$3 == "_start" { print $$1 }'); \
+	memsz=$$(nm build/userland/$*.pe | awk '$$3 == "__image_end" { print $$1 }'); \
+	if [ -z "$$entry" ] || [ -z "$$memsz" ]; then \
+		echo "ERROR: missing _start/__image_end in $*.pe"; \
+		exit 1; \
+	fi; \
+	entry=$$(( $(USER_BASE) + 0x$$entry )); \
+	memsz=$$(( 0x$$memsz )); \
+	$(ELFWRAP) $< $@ $(USER_BASE) $$entry $$memsz
+
+initrd.tar: $(INITRD_DEPS) $(USERLAND_ELFS)
+	@$(RM) -rf $(INITRD_STAGE)
+	@mkdir -p $(INITRD_STAGE)/bin
+	@cp -r $(INITRD_DIR)/. $(INITRD_STAGE)/
+	@for program in $(USER_PROGRAMS); do \
+		cp build/userland/$$program.elf $(INITRD_STAGE)/bin/$$program; \
+	done
 	$(TAR) --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \
-		-C $(INITRD_DIR) -cf $@ .
+		-C $(INITRD_STAGE) -cf $@ .
 	@ibytes=$$(wc -c < $@); \
 	if [ $$ibytes -gt $(INITRD_MAX_BYTES) ]; then \
 		echo "ERROR: $@ ($$ibytes bytes) exceeds INITRD_MAX_SIZE ($(INITRD_MAX_BYTES) bytes)"; \

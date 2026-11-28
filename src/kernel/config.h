@@ -1,5 +1,7 @@
 #pragma once
 
+#define MYOS_VERSION_STRING "v2.9.2"
+
 #define VGA_WIDTH 80
 #define VGA_HEIGHT 25
 
@@ -13,6 +15,20 @@
 #define COMMAND_HISTORY_SIZE 16
 
 #define PAGE_SIZE 4096
+
+// Private user virtual window used by ELF processes. It starts above the
+// kernel's 16 MiB identity map and below the recursive mapping at 0xFFC00000,
+// and is backed by per-process page tables (PDE 8..15).
+#define USER_BASE        0x02000000U
+#define USER_LIMIT       0x04000000U
+#define USER_STACK_TOP   USER_LIMIT
+#define USER_STACK_PAGES 8U
+#define USER_STACK_BOTTOM (USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE)
+#define USER_PDE_FIRST   (USER_BASE >> 22)
+#define USER_PDE_LAST    ((USER_LIMIT - 1U) >> 22)
+
+#define MAX_PROCESS_FDS 8
+#define MAX_TASK_NAME  32
 
 // Initrd boot metadata passed by the bootloader at physical addresses.
 #define INITRD_INFO_ADDR    0x0900
