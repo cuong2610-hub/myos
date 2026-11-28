@@ -5,8 +5,15 @@
 #include "arch/cpu.h"
 #include "arch/gdt.h"
 #include "drivers/pit.h"
+#include "drivers/keyboard.h"
 #include "fs/elf.h"
 #include "fs/vfs.h"
+#include "fs/fdtable.h"
+#include "kernel/signal.h"
+#include "kernel/service.h"
+#include "ipc/pipe.h"
+#include "ipc/mqueue.h"
+#include "ipc/futex.h"
 #include "kernel/config.h"
 
 // ============================================================
@@ -63,18 +70,6 @@ static void copy_basename(Task& task, const char* path)
     copy_task_name(task, path + start);
 }
 
-static void close_task_fds(Task& task)
-{
-    for (unsigned int i = 0; i < MAX_PROCESS_FDS; i++)
-    {
-        if (task.fds[i] >= 0)
-        {
-            vfs_close(task.fds[i]);
-            task.fds[i] = -1;
-        }
-    }
-}
-
 static void task_reset(int index)
 {
     Task& task = tasks[index];
@@ -86,6 +81,8 @@ static void task_reset(int index)
     task.mode = TASK_MODE_KERNEL;
     task.is_thread = false;
     task.priority = TASK_PRIORITY_NORMAL;
+    task.quantum = 0;
+    task.ready_since = timer_ticks;
     task.cpu_ticks = 0;
     task.runtime_ms = 0;
     task.runs = 0;
@@ -94,18 +91,203 @@ static void task_reset(int index)
     task.user_stack_top = 0;
     task.space = 0;
     task.space_ref_held = false;
-    for (unsigned int i = 0; i < MAX_PROCESS_FDS; i++)
-    {
-        task.fds[i] = -1;
-    }
+    task.files = 0;
+    task.signals = 0;
     task.exit_code = 0;
     task.sleep_until = 0;
+    task.blocking_queue = 0;
     task.entry = 0;
 }
 
 bool task_is_valid(int index)
 {
     return index >= 0 && index < MAX_TASKS;
+}
+
+// ------------------------------------------------------------
+// Wait queues
+// ------------------------------------------------------------
+
+void wait_queue_init(WaitQueue* queue)
+{
+    if (queue == 0)
+    {
+        return;
+    }
+    queue->count = 0;
+    for (unsigned int i = 0; i < WAIT_QUEUE_MAX; i++)
+    {
+        queue->tasks[i] = -1;
+    }
+}
+
+bool wait_queue_contains(WaitQueue* queue, int task)
+{
+    if (queue == 0)
+    {
+        return false;
+    }
+    for (unsigned int i = 0; i < queue->count; i++)
+    {
+        if (queue->tasks[i] == task)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool wait_queue_add(WaitQueue* queue, int task)
+{
+    if (queue == 0 || queue->count >= WAIT_QUEUE_MAX)
+    {
+        return false;
+    }
+    if (wait_queue_contains(queue, task))
+    {
+        return true;
+    }
+    queue->tasks[queue->count++] = task;
+    return true;
+}
+
+bool wait_queue_remove(WaitQueue* queue, int task)
+{
+    if (queue == 0)
+    {
+        return false;
+    }
+    for (unsigned int i = 0; i < queue->count; i++)
+    {
+        if (queue->tasks[i] == task)
+        {
+            queue->tasks[i] = queue->tasks[queue->count - 1];
+            queue->count--;
+            return true;
+        }
+    }
+    return false;
+}
+
+void task_mark_ready(int index)
+{
+    if (!task_is_valid(index))
+    {
+        return;
+    }
+    if (tasks[index].blocking_queue != 0)
+    {
+        wait_queue_remove(tasks[index].blocking_queue, index);
+    }
+    tasks[index].state = TASK_READY;
+    tasks[index].sleep_until = 0;
+    tasks[index].blocking_queue = 0;
+    tasks[index].ready_since = timer_ticks;
+}
+
+void task_wake_index(int index)
+{
+    if (!task_is_valid(index))
+    {
+        return;
+    }
+    if (tasks[index].state == TASK_BLOCKED)
+    {
+        task_mark_ready(index);
+    }
+}
+
+int wait_queue_wake_one(WaitQueue* queue)
+{
+    if (queue == 0 || queue->count == 0)
+    {
+        return -1;
+    }
+    int index = queue->tasks[0];
+    for (unsigned int i = 1; i < queue->count; i++)
+    {
+        queue->tasks[i - 1] = queue->tasks[i];
+    }
+    queue->count--;
+    task_wake_index(index);
+    return index;
+}
+
+int wait_queue_wake_n(WaitQueue* queue, unsigned int count)
+{
+    int woken = 0;
+    while (count > 0 && queue != 0 && queue->count > 0)
+    {
+        if (wait_queue_wake_one(queue) < 0)
+        {
+            break;
+        }
+        woken++;
+        count--;
+    }
+    return woken;
+}
+
+int wait_queue_wake_all(WaitQueue* queue)
+{
+    int woken = 0;
+    while (queue != 0 && queue->count > 0)
+    {
+        if (wait_queue_wake_one(queue) < 0)
+        {
+            break;
+        }
+        woken++;
+    }
+    return woken;
+}
+
+unsigned int task_block_prepared(unsigned int saved_esp, WaitQueue* queue)
+{
+    if (!task_is_valid(current_task))
+    {
+        return saved_esp;
+    }
+    tasks[current_task].saved_esp = saved_esp;
+    tasks[current_task].state = TASK_BLOCKED;
+    tasks[current_task].blocking_queue = queue;
+    return activate_next_task();
+}
+
+unsigned int task_block_current(unsigned int saved_esp, WaitQueue* queue)
+{
+    if (!task_is_valid(current_task))
+    {
+        return saved_esp;
+    }
+    if (queue != 0 && !wait_queue_add(queue, current_task))
+    {
+        // A full queue can only happen with more blocked tasks than slots;
+        // fall back to a plain reschedule so the caller retries later.
+        return schedule_from_current(saved_esp, true);
+    }
+    return task_block_prepared(saved_esp, queue);
+}
+
+int task_find_by_pid(unsigned int pid)
+{
+    for (int i = 2; i < MAX_TASKS; i++)
+    {
+        if (tasks[i].state != TASK_UNUSED && tasks[i].pid == pid)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+unsigned int task_current_tgid()
+{
+    if (!task_is_valid(current_task))
+    {
+        return 0;
+    }
+    return tasks[current_task].tgid;
 }
 
 static bool task_deadline_reached(unsigned int deadline)
@@ -120,18 +302,20 @@ static void wake_sleeping_tasks()
         if (tasks[i].state == TASK_SLEEPING &&
             task_deadline_reached(tasks[i].sleep_until))
         {
-            tasks[i].state = TASK_READY;
-            tasks[i].sleep_until = 0;
+            task_mark_ready(i);
         }
     }
 }
 
-// Select the highest-priority READY task. Equal priorities are chosen in
-// round-robin order starting after the interrupted task.
+// Select the highest-priority READY task. Equal priorities are ordered by how
+// long the task has been ready, so a short sleeper cannot repeatedly jump
+// ahead of a task that has waited longer. The scan starts after the current
+// slot to break exact ties round-robin.
 static int find_next_task()
 {
     int best = -1;
     unsigned int best_priority = 0;
+    unsigned int best_age = 0;
 
     for (int step = 1; step <= MAX_TASKS; step++)
     {
@@ -141,10 +325,14 @@ static int find_next_task()
             continue;
         }
 
-        if (best < 0 || tasks[index].priority > best_priority)
+        unsigned int age = timer_ticks - tasks[index].ready_since;
+        if (best < 0 ||
+            tasks[index].priority > best_priority ||
+            (tasks[index].priority == best_priority && age > best_age))
         {
             best = index;
             best_priority = tasks[index].priority;
+            best_age = age;
         }
     }
 
@@ -158,10 +346,49 @@ static int find_next_task()
 static void finalize_task_locked(int index)
 {
     Task& task = tasks[index];
+
+    // Remove the slot from every wait queue before waking anybody else. A
+    // stale entry could otherwise wake a completely unrelated task after the
+    // slot has been reused for a new process.
+    keyboard_wait_remove(index);
+    pipe_remove_waiter(index);
+    mqueue_remove_waiter(index);
+    futex_remove_waiter(index);
+    if (task.signals != 0)
+    {
+        wait_queue_remove(&task.signals->wait, index);
+    }
+
+    if (task.files != 0)
+    {
+        file_table_release(task.files);
+        task.files = 0;
+    }
+    if (task.signals != 0)
+    {
+        bool process_gone = true;
+        for (int j = 0; j < MAX_TASKS; j++)
+        {
+            if (j != index &&
+                tasks[j].signals == task.signals &&
+                tasks[j].state != TASK_UNUSED &&
+                tasks[j].state != TASK_DEAD)
+            {
+                process_gone = false;
+                break;
+            }
+        }
+        if (process_gone)
+        {
+            service_remove_pid(task.tgid);
+            futex_cleanup(task.signals);
+        }
+        signal_state_release(task.signals);
+        task.signals = 0;
+    }
     if (task.space != 0 && task.space_ref_held)
     {
         task.space_ref_held = false;
-        close_task_fds(task);
         if (task.space->refs > 0)
         {
             task.space->refs--;
@@ -221,6 +448,11 @@ unsigned int activate_next_task()
     current_task = next;
     tasks[current_task].state = TASK_RUNNING;
     tasks[current_task].runs++;
+    if (tasks[current_task].quantum == 0)
+    {
+        tasks[current_task].quantum =
+            TASK_QUANTUM_TICKS + tasks[current_task].priority;
+    }
     tss.esp0 = tasks[current_task].kernel_stack_top;
 
     AddressSpace* space = tasks[current_task].space;
@@ -259,6 +491,8 @@ unsigned int terminate_current_user_task()
     }
 
     AddressSpace* space = tasks[current_task].space;
+    unsigned int parent = tasks[current_task].ppid;
+    unsigned int tgid = tasks[current_task].tgid;
     for (int i = 0; i < MAX_TASKS; i++)
     {
         if (i != current_task && tasks[i].space == space &&
@@ -269,6 +503,10 @@ unsigned int terminate_current_user_task()
             tasks[i].saved_esp = 0;
         }
     }
+
+    service_remove_pid(tgid);
+    futex_cleanup(tasks[current_task].signals);
+    signal_notify_parent(parent, SIGCHLD);
 
     tasks[current_task].state = TASK_DEAD;
     tasks[current_task].exit_code = -1;
@@ -307,7 +545,11 @@ unsigned int task_exit_current(int exit_code)
                 tasks[i].saved_esp = 0;
             }
         }
+        service_remove_pid(current.tgid);
+        futex_cleanup(current.signals);
     }
+
+    signal_notify_parent(current.ppid, SIGCHLD);
 
     current.state = TASK_DEAD;
     current.exit_code = exit_code;
@@ -333,7 +575,7 @@ unsigned int schedule_from_current(
 
     if (make_current_ready && current.state == TASK_RUNNING)
     {
-        current.state = TASK_READY;
+        task_mark_ready(current_task);
     }
 
     return activate_next_task();
@@ -490,9 +732,18 @@ unsigned int task_create_kernel(const char* name, TaskFunction entry)
         return 0;
     }
 
+    SignalState* signals = signal_state_create();
+    if (signals == 0)
+    {
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+
     tasks[slot].pid = pid;
     tasks[slot].ppid = tasks[current_task].pid;
     tasks[slot].tgid = pid;
+    tasks[slot].signals = signals;
     copy_task_name(tasks[slot], name);
     tasks[slot].mode = TASK_MODE_KERNEL;
     tasks[slot].priority = TASK_PRIORITY_NORMAL;
@@ -551,6 +802,25 @@ unsigned int task_create_user(const char* name, unsigned int entry)
         return 0;
     }
 
+    FileTable* files = file_table_create();
+    if (files == 0)
+    {
+        user_space_release(space);
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+
+    SignalState* signals = signal_state_create();
+    if (signals == 0)
+    {
+        file_table_release(files);
+        user_space_release(space);
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+
     tasks[slot].pid = pid;
     tasks[slot].ppid = tasks[current_task].pid;
     tasks[slot].tgid = pid;
@@ -559,6 +829,8 @@ unsigned int task_create_user(const char* name, unsigned int entry)
     tasks[slot].priority = TASK_PRIORITY_NORMAL;
     tasks[slot].space = space;
     tasks[slot].space_ref_held = true;
+    tasks[slot].files = files;
+    tasks[slot].signals = signals;
     tasks[slot].user_stack_top = user_esp;
     tasks[slot].entry = (TaskFunction)entry;
     tasks[slot].saved_esp = create_user_context(slot, entry, user_esp);
@@ -640,6 +912,25 @@ unsigned int task_create_elf(
         return 0;
     }
 
+    FileTable* files = file_table_create();
+    if (files == 0)
+    {
+        user_space_release(space);
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+
+    SignalState* signals = signal_state_create();
+    if (signals == 0)
+    {
+        file_table_release(files);
+        user_space_release(space);
+        task_reset(slot);
+        irq_restore(flags);
+        return 0;
+    }
+
     tasks[slot].pid = pid;
     tasks[slot].ppid = tasks[current_task].pid;
     tasks[slot].tgid = pid;
@@ -648,6 +939,8 @@ unsigned int task_create_elf(
     tasks[slot].priority = TASK_PRIORITY_NORMAL;
     tasks[slot].space = space;
     tasks[slot].space_ref_held = true;
+    tasks[slot].files = files;
+    tasks[slot].signals = signals;
     tasks[slot].user_stack_top = user_esp;
     tasks[slot].entry = (TaskFunction)entry;
     tasks[slot].saved_esp = create_user_context(slot, entry, user_esp);
@@ -709,6 +1002,10 @@ unsigned int task_create_thread(
     tasks[slot].space = space;
     tasks[slot].space_ref_held = true;
     user_space_add_ref(space);
+    tasks[slot].files = tasks[current_task].files;
+    file_table_add_ref(tasks[slot].files);
+    tasks[slot].signals = tasks[current_task].signals;
+    signal_state_add_ref(tasks[slot].signals);
     tasks[slot].user_stack_top = user_stack;
     tasks[slot].entry = (TaskFunction)entry;
     tasks[slot].saved_esp = create_user_context(slot, entry, user_stack);
@@ -719,6 +1016,13 @@ unsigned int task_create_thread(
 
 void init_tasks()
 {
+    pipe_init();
+    mqueue_init();
+    futex_init();
+    signal_init();
+    service_init();
+    wait_queue_init(&keyboard_wait_queue);
+
     for (int i = 0; i < MAX_TASKS; i++)
     {
         task_reset(i);
@@ -755,6 +1059,25 @@ void init_tasks()
     task_create_kernel("task3", task_worker_entry);
 }
 
+static bool higher_priority_task_ready()
+{
+    if (!task_is_valid(current_task))
+    {
+        return false;
+    }
+    unsigned int current_priority = tasks[current_task].priority;
+    for (int i = 0; i < MAX_TASKS; i++)
+    {
+        if (i != current_task &&
+            tasks[i].state == TASK_READY &&
+            tasks[i].priority > current_priority)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Called only from isr_timer. It saves the interrupted frame, performs tick
 // accounting and wakeups, then returns the frame selected for normal IRETD.
 extern "C" unsigned int timer_interrupt(unsigned int saved_esp)
@@ -772,9 +1095,25 @@ extern "C" unsigned int timer_interrupt(unsigned int saved_esp)
     {
         tasks[current_task].cpu_ticks++;
         tasks[current_task].runtime_ms += 10;
+        if (tasks[current_task].quantum > 0)
+        {
+            tasks[current_task].quantum--;
+        }
     }
 
-    unsigned int next_esp = schedule_from_current(saved_esp, true);
+    // A task keeps the CPU until its slice expires, unless a higher-priority
+    // task becomes ready. This reduces needless context switches while keeping
+    // priority preemption immediate.
+    bool must_switch =
+        tasks[current_task].state != TASK_RUNNING ||
+        tasks[current_task].quantum == 0 ||
+        higher_priority_task_ready();
+
+    unsigned int next_esp = saved_esp;
+    if (must_switch)
+    {
+        next_esp = schedule_from_current(saved_esp, true);
+    }
     outb(0x20, 0x20);
     return next_esp;
 }
@@ -829,7 +1168,140 @@ bool task_kill(unsigned int pid)
         finalize_task_locked(target);
     }
 
+    signal_notify_parent(tasks[target].ppid, SIGCHLD);
     reap_spaces_locked();
+    irq_restore(flags);
+    return true;
+}
+
+bool task_kill_space(SignalState* state, int exit_code)
+{
+    unsigned int flags = irq_save();
+    if (state == 0)
+    {
+        irq_restore(flags);
+        return false;
+    }
+
+    bool killed = false;
+    unsigned int parent = 0;
+    unsigned int tgid = 0;
+    for (int i = 2; i < MAX_TASKS; i++)
+    {
+        Task& task = tasks[i];
+        if (task.signals != state ||
+            task.state == TASK_UNUSED ||
+            task.state == TASK_DEAD)
+        {
+            continue;
+        }
+        if (i == current_task)
+        {
+            // The running task must use task_exit_current(); freeing its
+            // kernel stack here would corrupt the interrupt return path.
+            continue;
+        }
+        if (!killed)
+        {
+            parent = task.ppid;
+            tgid = task.tgid;
+        }
+        task.state = TASK_DEAD;
+        task.exit_code = exit_code;
+        task.saved_esp = 0;
+        finalize_task_locked(i);
+        killed = true;
+    }
+
+    if (killed)
+    {
+        service_remove_pid(tgid);
+        futex_cleanup(state);
+        signal_notify_parent(parent, SIGCHLD);
+        reap_spaces_locked();
+    }
+    irq_restore(flags);
+    return killed;
+}
+
+bool task_get_process_info(unsigned int pid, ProcessInfo* info)
+{
+    if (info == 0)
+    {
+        return false;
+    }
+
+    unsigned int flags = irq_save();
+    int leader = -1;
+    for (int i = 0; i < MAX_TASKS; i++)
+    {
+        if (tasks[i].state == TASK_UNUSED)
+        {
+            continue;
+        }
+        if (tasks[i].tgid == pid && !tasks[i].is_thread)
+        {
+            leader = i;
+            break;
+        }
+        if (leader < 0 && tasks[i].pid == pid)
+        {
+            leader = i;
+        }
+    }
+
+    if (leader < 0)
+    {
+        irq_restore(flags);
+        return false;
+    }
+
+    Task& task = tasks[leader];
+    ProcessInfo result;
+    result.pid = task.pid;
+    result.ppid = task.ppid;
+    result.tgid = task.tgid;
+    result.threads = 0;
+    result.open_fds = 0;
+    result.cpu_ticks = 0;
+    result.state = (unsigned int)task.state;
+    result.exit_code = task.exit_code;
+
+    for (int i = 0; i < MAX_TASKS; i++)
+    {
+        if (tasks[i].state == TASK_UNUSED || tasks[i].tgid != task.tgid)
+        {
+            continue;
+        }
+        result.threads++;
+        result.cpu_ticks += tasks[i].cpu_ticks;
+        if (result.open_fds == 0 && tasks[i].files != 0)
+        {
+            result.open_fds = file_table_open_count(tasks[i].files);
+        }
+    }
+
+    *info = result;
+    irq_restore(flags);
+    return true;
+}
+
+bool task_set_priority(unsigned int pid, unsigned int priority)
+{
+    if (priority > TASK_PRIORITY_MAX)
+    {
+        return false;
+    }
+
+    unsigned int flags = irq_save();
+    int target = task_find_by_pid(pid);
+    if (target < 0)
+    {
+        irq_restore(flags);
+        return false;
+    }
+    tasks[target].priority = priority;
+    tasks[target].quantum = 0;
     irq_restore(flags);
     return true;
 }

@@ -75,7 +75,7 @@ extern "C" void _start()
         vga,
         cursor_x,
         cursor_y,
-        "              MyOS v2.9.2\n",
+        "              MyOS v2.9.3\n",
         COLOR_GREEN
     );
     print(

@@ -1,8 +1,8 @@
-# MyOS (v2.9.2)
+# MyOS (v2.9.3)
 
 A freestanding 32-bit x86 Protected Mode operating system kernel written in C++ and NASM assembly, built for QEMU and MSYS2 UCRT64.
 
-MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected Mode and includes an E820-backed physical memory manager, 2-level paging with recursive mapping, a page-granular kernel heap, a preemptive priority round-robin scheduler, Ring 3 user-mode isolation with `INT 0x80` system calls, an ELF32 executable loader that runs standalone programs from `/bin`, process and thread management, PS/2 keyboard & mouse drivers, a COM1 serial console, and a read-only USTAR `initrd` mounted via a Virtual File System (VFS).
+MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected Mode and includes an E820-backed physical memory manager, 2-level paging with recursive mapping, a page-granular kernel heap, a preemptive priority scheduler with time slices and aging, Ring 3 user-mode isolation with `INT 0x80` system calls, an ELF32 executable loader that runs standalone programs from `/bin`, process and thread management, blocking I/O, pipes and named message queues, futex-style synchronization, cooperative signals, a named system service registry, PS/2 keyboard & mouse drivers, a COM1 serial console, and a read-only USTAR `initrd` mounted via a Virtual File System (VFS).
 
 ---
 
@@ -26,13 +26,20 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
   - **Paging**: 2-level 32-bit paging with `CR0.PG` and `CR0.WP` enabled. Identity-maps `0..16 MiB` as supervisor-only, maps `16..20 MiB` via a dedicated heap page table, and reserves PDE 1023 (`0xFFC00000` / `0xFFFFF000`) for recursive access. `page_map()` refuses silent overwrites, `page_map_replace()` returns displaced frames, and `page_unmap()` reclaims empty dynamic page tables (`PDE >= 5`).
   - **Kernel Heap**: First-fit page-granular allocator (`kmalloc` / `kfree`) managing the 1023-page virtual window `[0x01000000, 0x013FF000)` with automatic coalescing and pointer/metadata validation.
 - **Multitasking, Ring 3 & Syscalls (`src/sched/`, `src/kernel/syscall.cpp`, `src/user/`, `userland/`)**
-  - Preemptive priority round-robin scheduler for up to 16 concurrent tasks (`8 KiB` kernel stacks). `PID 0` is the kernel shell; `PID 1` is the permanent low-priority idle task.
-  - Processes own an `AddressSpace` (private `CR3`, refcounted across threads). Threads share their process address space, PID group (`tgid`), and file descriptors.
+  - Preemptive priority scheduler for up to 16 concurrent tasks (`8 KiB` kernel stacks) with per-task time slices: a quantum of 3 ticks plus the task priority, and longest-ready-first ordering among equal priorities so recently unblocked tasks cannot starve longer waiters. `PID 0` is the kernel shell; `PID 1` is the permanent low-priority idle task.
+  - Processes own an `AddressSpace`, a refcounted `FileTable`, and a shared `SignalState` (private `CR3` and signal state per process). Threads share their process address space, PID group (`tgid`), file descriptors, and signal state.
   - **User memory isolation**: the kernel page directory is cloned for every process, but the user window `0x02000000..0x03FFFFFF` is backed by private page tables. User stacks live at `0x03F00000..0x04000000`; kernel mappings stay supervisor-only.
   - **ELF32 loader** (`src/fs/elf.cpp`): validates the ELF header and program headers, loads `PT_LOAD` segments into the private address space, applies segment flags, and rejects truncated or malformed images.
   - **Standalone userland** (`userland/`): programs are compiled and linked as position-absolute PE images at `0x02000000`, flattened with `objcopy -O binary`, and wrapped into ELF32 `ET_EXEC` by `tools/elfwrap.cpp`. `make` stages them into `build/initrd/bin/` and packs them into `initrd.tar`.
-  - `INT 0x80` system call ABI (`EAX` = number, `EBX`/`ECX`/`EDX` = arguments, `EAX` = result) with per-page user pointer validation across the current process's page tables.
-  - Process exit, fault isolation, and resource reclamation: dead tasks release file descriptors, thread references, and private page tables; address spaces are destroyed only after the last reference and once their `CR3` is no longer loaded.
+  - `INT 0x80` system call ABI (`EAX` = number, `EBX`/`ECX`/`EDX` = arguments, `EAX` = result) with per-page user pointer validation across the current process's page tables. Blocking calls return a private restart code (`0xFFFFFFFE`) which the userlib wrappers retry transparently, keeping state transitions atomic and timeout-aware.
+  - Process exit, fault isolation, and resource reclamation: dead tasks release file descriptors, thread references, wait-queue entries, service registrations, futexes, signal state, and private page tables; resources are destroyed only after the last reference and once their `CR3` is no longer loaded.
+- **IPC, Synchronization & System Services (`src/ipc/`, `src/kernel/signal.cpp`, `src/kernel/service.cpp`)**
+  - **Wait queues**: generic blocking primitive used by keyboard reads, pipes, message queues, futexes, and signal waits. Tasks enter `TASK_BLOCKED`/`TASK_SLEEPING` and are woken by `wait_queue_wake_one`/`n`/`all`.
+  - **Pipes** (`src/ipc/pipe.cpp`): anonymous byte streams created with `pipe()`; reader/writer ends are file descriptors with blocking read/write, EOF detection, and writer/reader wakeups.
+  - **Named message queues** (`src/ipc/mqueue.cpp`): global queues openable by name from unrelated processes, with whole-message copies (up to 64 bytes), blocking send/receive, and reference-counted lifetime.
+  - **Futures/futexes** (`src/ipc/futex.cpp`): address-keyed wait queues attached to a process's signal state for user-space synchronization, with optional timeouts and wake(`count`) support.
+  - **Signals** (`src/kernel/signal.cpp`): process-wide pending/blocked masks with cooperative `sigwait()` delivery. Fatal signals terminate a process unless a thread explicitly registered interest; `SIGCHLD` notifies a parent on child exit.
+  - **Service registry** (`src/kernel/service.cpp`): named services mapping a name to a PID and message-queue ID. Services are removed automatically when their process exits. `/bin/ipcserver` and `/bin/ipcclient` demonstrate cross-process discovery, notification, and request/reply.
 - **Initrd & Virtual File System (`src/fs/`, `initrd/`)**
   - `VFS` layer supporting up to 4 mount points and 16 open file handles (`vfs_open`, `vfs_read`, `vfs_close`, `vfs_seek`, `vfs_readdir`, `vfs_stat`).
   - Read-only `USTAR` parser validating `ustar` headers, checksums, octal fields, and rejecting malformed sizes or `..` path traversal.
@@ -76,25 +83,31 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
 ├── initrd/                    # Files packed into initrd.tar (USTAR) and mounted at /
 │   ├── hello.txt
 │   ├── readme.txt
-│   └── bin/                   # Staged ELF32 executables (hello, thread, fault)
+│   └── bin/                   # Staged ELF32 executables (hello, thread, fault,
+│                              #   ipcserver, ipcclient)
 ├── userland/                  # Standalone Ring 3 programs + CRT/linker script
 │   ├── crt0.asm
 │   ├── user.ld
 │   ├── userlib.h / userlib.cpp
 │   ├── hello.cpp
 │   ├── thread.cpp
-│   └── fault.cpp
+│   ├── fault.cpp
+│   ├── ipcserver.cpp
+│   └── ipcclient.cpp
 ├── tools/
 │   ├── elfwrap.cpp            # Flat binary -> ELF32 ET_EXEC wrapper
 │   └── serial-test.sh         # Headless COM1 TCP automated shell & self-test runner
 └── src/
     ├── arch/                  # GDT/TSS, IDT + 8259 PIC, port I/O & CPU/IRQ helpers
     ├── drivers/               # VGA scrollback console, COM1 serial, PS/2 keyboard & mouse, PIT
-    ├── fs/                    # USTAR parser, VFS layer, ELF32 loader, initrd mount
-    ├── kernel/                # _start entry, shell, console, syscall dispatch, selftests
+    ├── fs/                    # USTAR parser, VFS layer, ELF32 loader, initrd mount,
+│                              #   shared FD table (fdtable)
+    ├── ipc/                   # Wait queues, pipes, message queues, futexes
+    ├── kernel/                # _start entry, shell, console, syscall dispatch,
+│                              #   signals, service registry, selftests
     ├── lib/                   # Freestanding string & argument parsing helpers
     ├── mm/                    # PMM, paging, kernel heap, user address spaces
-    ├── sched/                 # Preemptive scheduler, processes, threads, lifecycle
+    ├── sched/                 # Priority scheduler, processes, threads, lifecycle
     └── user/                  # Embedded Ring 3 demo & Ring 3 self-test programs
 ```
 
@@ -144,7 +157,7 @@ make test QEMU=/path/to/qemu-system-i386
 | :--- | :--- | :--- |
 | **General** | `help` | List available commands |
 | | `clear`, `cls` | Clear the VGA screen |
-| | `about`, `ver` | Display OS and kernel version (`MyOS v2.9.2`) |
+| | `about`, `ver` | Display OS and kernel version (`MyOS v2.9.3`) |
 | | `ticks`, `uptime` | Show PIT tick count (`100 Hz`) and uptime in seconds |
 | | `mouse` | Show PS/2 mouse presence, coordinates, wheel, and buttons |
 | | `echo <text>` | Print text to the console |
@@ -165,7 +178,7 @@ make test QEMU=/path/to/qemu-system-i386
 | **Filesystem** | `ls [dir]` | List directory entries in the VFS (defaults to `/`) |
 | | `cat <file>` | Print contents of a file from the VFS |
 | | `fsinfo` | Display `initrd` boot metadata, VFS mounts, and open handle count |
-| **Diagnostics** | `selftest [suite]` | Run built-in kernel self-tests (`all`, `mem`, `sched`, `user`, `input`, `fs`) |
+| **Diagnostics** | `selftest [suite]` | Run built-in kernel self-tests (`all`, `mem`, `sched`, `user`, `elf`, `input`, `fs`, `ipc`) |
 
 ### `selftest` Suites
 
@@ -175,6 +188,7 @@ make test QEMU=/path/to/qemu-system-i386
 - `elf`: `ELF` (loader validation, execution, and fault cleanup) and `THREAD` (shared address-space threads)
 - `input`: `INPUT_IRQ`
 - `fs`: `USTAR`, `VFS`, `INITRD`
+- `ipc`: `PIPE`, `MQUEUE`, `FUTEX`, `SIGNAL`, `SERVICE`, `PROCINFO`
 
 ---
 
@@ -198,6 +212,24 @@ make test QEMU=/path/to/qemu-system-i386
 | `14` | `lseek` | File descriptor, offset | New offset, `0xFFFFFFFF` on error |
 | `15` | `thread_create` | Entry address, user stack top | New thread PID, `0` on error |
 | `16` | `ticks` | — | Current PIT tick count |
+| `17` | `pipe` | `int fds[2]` (out) | `0` on success, `0xFFFFFFFF` on error |
+| `18` | `mq_open` | Name | Message-queue fd (`>= 3`), `0xFFFFFFFF` on error |
+| `19` | `mq_close` | Message-queue fd | `0`, `0xFFFFFFFF` on error |
+| `20` | `mq_send` | fd, data, size (`<= 64`) | Bytes sent, `0xFFFFFFFF` on error |
+| `21` | `mq_recv` | fd, buffer, size | Bytes received, `0xFFFFFFFF` on error |
+| `22` | `futex_wait` | Address, expected value, timeout ms (`0xFFFFFFFF` = infinite) | `0` on wake/timeout, `0xFFFFFFFF` on error |
+| `23` | `futex_wake` | Address, count | Number of waiters woken |
+| `24` | `sigsend` | Target PID/TGID, signal number | `0` on success, `0xFFFFFFFF` on error |
+| `25` | `sigwait` | Signal bit set, timeout ms, `unsigned int*` out | Signal number, `0` on timeout, `0xFFFFFFFF` on error |
+| `26` | `sigprocmask` | Blocked signal mask | Previous mask |
+| `27` | `sigpending` | — | Pending signal mask |
+| `28` | `service_register` | Name, message-queue fd | `0` on success, `0xFFFFFFFF` on error |
+| `29` | `service_lookup` | Name, `unsigned int*` PID out, `unsigned int*` queue out | `1` found, `0` not found, `0xFFFFFFFF` on error |
+| `30` | `service_unregister` | Name | `0` on success, `0xFFFFFFFF` on error |
+| `31` | `process_info` | PID, `ProcessInfo*` out | `0` on success, `0xFFFFFFFF` on error |
+| `32` | `set_priority` | PID, priority (`0..3`) | `0` on success, `0xFFFFFFFF` on error |
+
+Blocking calls (`read`, `mq_send`, `mq_recv`, `futex_wait`, `sigwait`) may return `0xFFFFFFFE` internally; the `userlib` wrappers automatically re-issue the syscall so user programs never observe it. Message queues are shared by name, so independent Ring 3 processes can rendezvous without inherited descriptors.
 
 ---
 
@@ -210,3 +242,5 @@ make test QEMU=/path/to/qemu-system-i386
 - **Static task slots & uniprocessor**: Maximum of 16 concurrent tasks; single-core x86 only (8259 PIC, no APIC/SMP).
 - **No FPU/SSE**: Built with `-mno-sse -mno-sse2 -mno-mmx -mno-80387`.
 - **Polled serial RX**: COM1 input is drained in the shell idle loop rather than via IRQ4.
+- **Cooperative signals**: Signals are consumed explicitly with `sigwait()`; there are no user-installed handlers or automatic context switches into signal code. Fatal signals terminate a process unless a thread registered interest.
+- **Restartable blocking I/O**: A blocking syscall that already made partial progress returns that partial count instead of restarting, so callers that need an exact byte count should retry.

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Headless shell & kernel self-test: boot MyOS, drive the shell over COM1,
-# and verify commands, memory consistency, scheduler, Ring 3, and self-tests.
+# and verify commands, memory consistency, scheduler, Ring 3, IPC, and self-tests.
 #
 # QEMU on Windows does not read a piped stdin for `-serial stdio`, so this
 # uses a TCP serial backend plus bash's /dev/tcp client instead.
@@ -95,7 +95,10 @@ send_cmd "usertest" 2
 send_cmd "exec /bin/hello" 3
 send_cmd "exec /bin/thread" 3
 send_cmd "exec /bin/fault" 3
+send_cmd "spawn /bin/ipcserver" 1
+send_cmd "exec /bin/ipcclient" 3
 send_cmd "selftest all" 8
+send_cmd "selftest ipc" 8
 send_cmd "mem" 1
 
 exec 3<&-
@@ -122,9 +125,9 @@ check_absent()
     fi
 }
 
-check_present "MyOS v2.9.2" "boot banner"
+check_present "MyOS v2.9.3" "boot banner"
 check_present "Available commands:" "help output"
-check_present "MyOS kernel v2.9.2" "ver output"
+check_present "MyOS kernel v2.9.3" "ver output"
 check_present "kfree: OK" "heap command output"
 check_present "Mapped virtual 0x40000000" "map command output"
 check_present "Unmapped 0x40000000" "unmap command output"
@@ -153,7 +156,7 @@ check_present "/ -> ustar" "fsinfo VFS root mount"
 check_present "hello.txt" "ls hello.txt output"
 check_present "readme.txt" "ls readme.txt output"
 check_present "Hello from MyOS initrd filesystem!" "cat hello.txt output"
-check_present "MyOS v2.9.2 - Initrd Filesystem" "cat readme.txt output"
+check_present "MyOS v2.9.3 - Initrd Filesystem" "cat readme.txt output"
 check_present "cat: '/missing.txt': file not found" "missing file error output"
 check_present "Hello from /bin/hello (ELF32 Ring 3)!" "exec /bin/hello output"
 check_present "\[exit 0\]" "exec /bin/hello exit status"
@@ -162,6 +165,15 @@ check_present "ELF_FAULT_START" "exec /bin/fault output"
 check_present "R3_SYSCALL_OK" "Ring 3 syscall validation"
 check_present "R3_FAULT_START" "Ring 3 fault test start"
 check_present "User task terminated." "Ring 3 fault isolation"
+check_present "IPC_SERVER_READY" "IPC service registration"
+check_present "IPC_CLIENT_REPLY=ECHO:PING" "cross-process IPC echo reply"
+check_present "IPC_CLIENT_SERVER_STATE=" "process info syscall"
+check_present "\[TEST\] PIPE: PASS" "pipe IPC self-test"
+check_present "\[TEST\] MQUEUE: PASS" "message queue self-test"
+check_present "\[TEST\] FUTEX: PASS" "futex synchronization self-test"
+check_present "\[TEST\] SIGNAL: PASS" "signal self-test"
+check_present "\[TEST\] SERVICE: PASS" "service registry self-test"
+check_present "\[TEST\] PROCINFO: PASS" "process info self-test"
 check_present "SELFTEST_ALL_PASS" "overall self-test pass marker"
 
 check_absent "R3_SYSCALL_FAIL" "Ring 3 syscall validation failure"
@@ -178,5 +190,5 @@ if [ -z "$FIRST_FREE" ] || [ "$FIRST_FREE" != "$LAST_FREE" ]; then
     exit 1
 fi
 
-echo "TEST PASS: shell, memory, scheduler, Ring 3, and input tests passed (free pages=${LAST_FREE})"
+echo "TEST PASS: shell, memory, scheduler, Ring 3, IPC, and input tests passed (free pages=${LAST_FREE})"
 exit 0

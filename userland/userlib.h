@@ -13,6 +13,70 @@ extern "C" int sys_lseek(int fd, unsigned int offset);
 extern "C" int sys_thread_create(unsigned int entry, unsigned int stack);
 extern "C" int sys_brk(unsigned int address);
 
+// v2.9.3 process and system service calls.
+#define USER_WAIT_INFINITE 0xFFFFFFFFU
+#define USER_SYSCALL_RESTART 0xFFFFFFFEU
+
+#define USER_SIGHUP  1
+#define USER_SIGINT  2
+#define USER_SIGQUIT 3
+#define USER_SIGKILL 9
+#define USER_SIGUSR1 10
+#define USER_SIGSEGV 11
+#define USER_SIGUSR2 12
+#define USER_SIGPIPE 13
+#define USER_SIGTERM 15
+#define USER_SIGCHLD 17
+#define USER_SIGCONT 18
+#define USER_SIGSTOP 19
+#define USER_SIGNAL_BIT(sig) (1U << ((sig) - 1))
+
+#define USER_PRIORITY_IDLE     0
+#define USER_PRIORITY_NORMAL   1
+#define USER_PRIORITY_HIGH     2
+#define USER_PRIORITY_REALTIME 3
+
+struct UserProcessInfo
+{
+    unsigned int pid;
+    unsigned int ppid;
+    unsigned int tgid;
+    unsigned int threads;
+    unsigned int open_fds;
+    unsigned int cpu_ticks;
+    unsigned int state;
+    int exit_code;
+};
+
+extern "C" int sys_pipe(int fds[2]);
+extern "C" int sys_mq_open(const char* name);
+extern "C" int sys_mq_close(int fd);
+extern "C" int sys_mq_send(int fd, const void* data, unsigned int size);
+extern "C" int sys_mq_recv(int fd, void* data, unsigned int size);
+extern "C" int sys_futex_wait(
+    unsigned int* address,
+    unsigned int expected,
+    unsigned int timeout_ms
+);
+extern "C" int sys_futex_wake(unsigned int* address, unsigned int count);
+extern "C" int sys_sigsend(unsigned int pid, unsigned int signal_number);
+extern "C" unsigned int sys_sigwait(
+    unsigned int set,
+    unsigned int timeout_ms,
+    unsigned int* out_signal
+);
+extern "C" unsigned int sys_sigprocmask(unsigned int mask);
+extern "C" unsigned int sys_sigpending();
+extern "C" int sys_service_register(const char* name, int queue_fd);
+extern "C" int sys_service_lookup(
+    const char* name,
+    unsigned int* pid,
+    unsigned int* queue_id
+);
+extern "C" int sys_service_unregister(const char* name);
+extern "C" int sys_process_info(unsigned int pid, UserProcessInfo* info);
+extern "C" int sys_set_priority(unsigned int pid, unsigned int priority);
+
 unsigned int getpid();
 unsigned int getppid();
 unsigned int gettid();

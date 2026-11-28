@@ -44,7 +44,7 @@ INITRD_STAGE = build/initrd
 INITRD_MAX_BYTES = 983040
 
 USER_BASE = 0x02000000
-USER_PROGRAMS = hello thread fault
+USER_PROGRAMS = hello thread fault ipcserver ipcclient
 USERLAND_CXXFLAGS = $(CXXFLAGS) -Iuserland
 USERLAND_PES = $(addprefix build/userland/,$(addsuffix .pe,$(USER_PROGRAMS)))
 USERLAND_ELFS = $(addprefix build/userland/,$(addsuffix .elf,$(USER_PROGRAMS)))

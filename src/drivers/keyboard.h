@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sched/wait.h"
+
 #define KEYBOARD_BUFFER_SIZE 256
 
 #define KEY_NONE  0x00000000
@@ -17,7 +19,10 @@ extern volatile unsigned int keyboard_dropped;
 extern volatile bool shift_pressed;
 extern volatile bool extended_scancode;
 
+extern WaitQueue keyboard_wait_queue;
+
 void keyboard_push(int key);
+void keyboard_wait_remove(int task);
 char scancode_to_ascii(unsigned char scancode);
 bool keyboard_available();
 bool keyboard_try_get(int& key);

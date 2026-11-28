@@ -22,6 +22,10 @@ volatile unsigned int keyboard_dropped = 0;
 volatile bool shift_pressed = false;
 volatile bool extended_scancode = false;
 
+// Tasks blocked in read(fd=0) wait here until the interrupt handler pushes a
+// scancode into the buffer.
+WaitQueue keyboard_wait_queue;
+
 void keyboard_push(int key)
 {
     unsigned int flags = irq_save();
@@ -40,7 +44,14 @@ void keyboard_push(int key)
     keyboard_buffer[keyboard_head] = key;
     keyboard_head = next;
 
+    wait_queue_wake_all(&keyboard_wait_queue);
+
     irq_restore(flags);
+}
+
+void keyboard_wait_remove(int task)
+{
+    wait_queue_remove(&keyboard_wait_queue, task);
 }
 
 char scancode_to_ascii(

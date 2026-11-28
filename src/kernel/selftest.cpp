@@ -4,6 +4,8 @@
 #include "drivers/pit.h"
 #include "drivers/vga.h"
 #include "kernel/config.h"
+#include "kernel/service.h"
+#include "kernel/signal.h"
 #include "kernel/syscall.h"
 #include "lib/string.h"
 #include "mm/heap.h"
@@ -15,10 +17,22 @@
 #include "fs/vfs.h"
 #include "fs/initrd.h"
 #include "fs/elf.h"
+#include "ipc/futex.h"
+#include "ipc/mqueue.h"
+#include "ipc/pipe.h"
 
 static volatile unsigned int st_worker_a_count = 0;
 static volatile unsigned int st_worker_b_count = 0;
 static volatile bool st_oneshot_ran = false;
+
+static volatile bool st_signal_ready = false;
+static volatile bool st_signal_done = false;
+static volatile unsigned int st_signal_result = 0;
+
+static volatile bool st_service_ready = false;
+static volatile bool st_service_done = false;
+
+static volatile bool st_info_done = false;
 
 static void st_worker_a()
 {
@@ -1198,6 +1212,341 @@ static bool test_initrd()
     return true;
 }
 
+static bool test_pipe()
+{
+    unsigned int free_before = free_memory_pages;
+    unsigned int before = pipe_count();
+
+    int id = pipe_create();
+    if (id < 0 || pipe_count() != before + 1 ||
+        !pipe_has_readers(id) || !pipe_has_writers(id))
+    {
+        return false;
+    }
+
+    char message[8];
+    for (unsigned int i = 0; i < sizeof(message); i++)
+    {
+        message[i] = 0;
+    }
+    if (pipe_write(id, "myos", 4) != 4 || pipe_readable(id) != 4)
+    {
+        pipe_close_read(id);
+        pipe_close_write(id);
+        return false;
+    }
+
+    char received[8];
+    for (unsigned int i = 0; i < sizeof(received); i++)
+    {
+        received[i] = 0;
+    }
+    if (pipe_read(id, received, sizeof(received)) != 4 ||
+        !string_equal(received, "myos") ||
+        pipe_readable(id) != 0 ||
+        pipe_writable(id) != PIPE_BUFFER_SIZE)
+    {
+        pipe_close_read(id);
+        pipe_close_write(id);
+        return false;
+    }
+
+    pipe_close_write(id);
+    if (pipe_has_writers(id) || pipe_read(id, received, 4) != 0)
+    {
+        pipe_close_read(id);
+        return false;
+    }
+    pipe_close_read(id);
+
+    return pipe_count() == before && free_memory_pages == free_before;
+}
+
+static bool test_mqueue()
+{
+    unsigned int free_before = free_memory_pages;
+    unsigned int before = mq_count();
+
+    int first = mq_open("/st_queue");
+    int second = mq_open("/st_queue");
+    if (first < 0 || second < 0 || mq_count() != before + 1)
+    {
+        if (first >= 0) mq_close(first);
+        if (second >= 0) mq_close(second);
+        return false;
+    }
+
+    if (mq_send(first, "ping", 4) != 4 || mq_empty(second))
+    {
+        mq_close(first);
+        mq_close(second);
+        return false;
+    }
+
+    char buffer[8];
+    for (unsigned int i = 0; i < sizeof(buffer); i++)
+    {
+        buffer[i] = 0;
+    }
+    if (mq_recv(second, buffer, sizeof(buffer)) != 4 ||
+        !string_equal(buffer, "ping") || !mq_empty(first))
+    {
+        mq_close(first);
+        mq_close(second);
+        return false;
+    }
+
+    mq_close(first);
+    mq_close(second);
+    return mq_count() == before && free_memory_pages == free_before;
+}
+
+static bool test_futex()
+{
+    unsigned int free_before = free_memory_pages;
+    unsigned int before = futex_count();
+
+    SignalState* state = signal_state_create();
+    if (state == 0)
+    {
+        return false;
+    }
+    WaitQueue* queue = futex_lookup(state, 0x1234U, true);
+    if (queue == 0 || futex_count() != before + 1)
+    {
+        signal_state_release(state);
+        return false;
+    }
+
+    // A live waiter keeps the futex allocated.
+    wait_queue_add(queue, -1);
+    futex_release_if_empty(state, 0x1234U);
+    if (futex_count() != before + 1)
+    {
+        signal_state_release(state);
+        return false;
+    }
+
+    wait_queue_remove(queue, -1);
+    futex_release_if_empty(state, 0x1234U);
+    signal_state_release(state);
+
+    return futex_count() == before && free_memory_pages == free_before;
+}
+
+static void st_signal_worker()
+{
+    st_signal_result = 0;
+    st_signal_done = false;
+
+    SignalState* state = tasks[current_task].signals;
+    if (state != 0)
+    {
+        state->wait_set |= SIGNAL_BIT(SIGUSR1);
+    }
+    st_signal_ready = true;
+
+    unsigned int signal = 0;
+    unsigned int spins = 0;
+    while (signal == 0 && spins < 100000)
+    {
+        if (state != 0)
+        {
+            signal = signal_take_pending(state, SIGNAL_BIT(SIGUSR1));
+        }
+        if (signal == 0)
+        {
+            task_yield();
+            spins++;
+        }
+    }
+
+    st_signal_result = signal;
+    st_signal_done = true;
+    task_sleep(20);
+}
+
+static void st_fatal_worker()
+{
+    while (1)
+    {
+        task_yield();
+    }
+}
+
+static bool test_signal()
+{
+    unsigned int free_before = free_memory_pages;
+
+    if (signal_send(9999, SIGUSR1) != SIGNAL_INVALID ||
+        !signal_is_fatal(SIGTERM) || signal_is_fatal(SIGUSR1))
+    {
+        return false;
+    }
+
+    st_signal_ready = false;
+    st_signal_done = false;
+    unsigned int pid = task_create_kernel("st_signal", st_signal_worker);
+    if (pid <= 1)
+    {
+        return false;
+    }
+
+    unsigned int waited = 0;
+    while (!st_signal_ready && waited < 500)
+    {
+        task_sleep(10);
+        waited += 10;
+    }
+    if (!st_signal_ready)
+    {
+        task_kill(pid);
+        return false;
+    }
+    task_sleep(10);
+
+    if (signal_send(pid, SIGUSR1) != SIGNAL_QUEUED)
+    {
+        st_signal_done = true;
+        task_kill(pid);
+        return false;
+    }
+
+    waited = 0;
+    while (!st_signal_done && waited < 1000)
+    {
+        task_sleep(10);
+        waited += 10;
+    }
+    bool ok = st_signal_done && st_signal_result == (unsigned int)SIGUSR1;
+    st_signal_done = true;
+    if (!wait_for_pid_dead(pid, 1000))
+    {
+        return false;
+    }
+    if (!ok)
+    {
+        return false;
+    }
+
+    // A fatal signal with no registered waiter terminates the process.
+    unsigned int fatal_pid = task_create_kernel("st_fatal", st_fatal_worker);
+    if (fatal_pid <= 1)
+    {
+        return false;
+    }
+    task_sleep(20);
+    if (signal_send(fatal_pid, SIGTERM) != SIGNAL_TERMINATE_OTHER ||
+        !wait_for_pid_dead(fatal_pid, 1000))
+    {
+        return false;
+    }
+    task_sleep(20);
+
+    return free_memory_pages == free_before;
+}
+
+static void st_service_worker()
+{
+    int queue = mq_open("/st_service");
+    st_service_ready = service_register("/st_service", queue);
+    while (!st_service_done)
+    {
+        task_yield();
+    }
+    mq_close(queue);
+}
+
+static bool test_service()
+{
+    unsigned int free_before = free_memory_pages;
+    unsigned int before = service_count();
+
+    st_service_ready = false;
+    st_service_done = false;
+    unsigned int pid = task_create_kernel("st_service", st_service_worker);
+    if (pid <= 1)
+    {
+        return false;
+    }
+
+    unsigned int waited = 0;
+    while (!st_service_ready && waited < 500)
+    {
+        task_sleep(10);
+        waited += 10;
+    }
+    if (!st_service_ready)
+    {
+        st_service_done = true;
+        task_kill(pid);
+        return false;
+    }
+
+    unsigned int service_pid = 0;
+    int queue_id = -1;
+    bool found = service_lookup("/st_service", &service_pid, &queue_id);
+    bool count_ok = service_count() == before + 1;
+
+    st_service_done = true;
+    bool exited = wait_for_pid_dead(pid, 1000);
+    task_sleep(20);
+
+    return found && count_ok && service_pid == pid && queue_id >= 0 &&
+           exited && service_count() == before &&
+           free_memory_pages == free_before;
+}
+
+static void st_info_worker()
+{
+    while (!st_info_done)
+    {
+        task_yield();
+    }
+}
+
+static bool test_process_info()
+{
+    unsigned int free_before = free_memory_pages;
+
+    ProcessInfo self;
+    if (!task_get_process_info(0, &self) || self.pid != 0 || self.tgid != 0)
+    {
+        return false;
+    }
+
+    st_info_done = false;
+    unsigned int pid = task_create_kernel("st_info", st_info_worker);
+    if (pid <= 1)
+    {
+        return false;
+    }
+
+    ProcessInfo info;
+    bool ok = task_get_process_info(pid, &info) &&
+              info.pid == pid && info.tgid == pid &&
+              info.threads >= 1 && info.state != (unsigned int)TASK_DEAD;
+    if (!task_set_priority(pid, TASK_PRIORITY_HIGH))
+    {
+        ok = false;
+    }
+    int new_priority = -1;
+    if (task_is_valid(task_find_by_pid(pid)))
+    {
+        new_priority = (int)tasks[task_find_by_pid(pid)].priority;
+    }
+    if (new_priority != (int)TASK_PRIORITY_HIGH)
+    {
+        ok = false;
+    }
+
+    st_info_done = true;
+    bool exited = wait_for_pid_dead(pid, 1000);
+    task_sleep(20);
+
+    return ok && exited && free_memory_pages == free_before;
+}
+
 bool run_selftest_suite(
     volatile unsigned char* vga,
     int& cursor_x,
@@ -1212,16 +1561,17 @@ bool run_selftest_suite(
     bool run_elf = run_all || string_equal(target, "elf");
     bool run_input = run_all || string_equal(target, "input");
     bool run_fs = run_all || string_equal(target, "fs");
+    bool run_ipc = run_all || string_equal(target, "ipc");
 
     if (!run_mem && !run_sched && !run_user && !run_elf &&
-        !run_input && !run_fs)
+        !run_input && !run_fs && !run_ipc)
     {
         print(vga, cursor_x, cursor_y,
-              "\nUsage: selftest [all|mem|sched|user|elf|input|fs]\n", COLOR_RED);
+              "\nUsage: selftest [all|mem|sched|user|elf|input|fs|ipc]\n", COLOR_RED);
         return false;
     }
 
-    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.2 self-tests...\n", COLOR_CYAN);
+    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.3 self-tests...\n", COLOR_CYAN);
 
     bool all_ok = true;
 
@@ -1264,6 +1614,24 @@ bool run_selftest_suite(
         bool input_ok = test_input_and_irq();
         st_report(vga, cursor_x, cursor_y, "INPUT_IRQ", input_ok);
         all_ok = all_ok && input_ok;
+    }
+
+    if (run_ipc)
+    {
+        bool pipe_ok = test_pipe();
+        st_report(vga, cursor_x, cursor_y, "PIPE", pipe_ok);
+        bool mq_ok = test_mqueue();
+        st_report(vga, cursor_x, cursor_y, "MQUEUE", mq_ok);
+        bool futex_ok = test_futex();
+        st_report(vga, cursor_x, cursor_y, "FUTEX", futex_ok);
+        bool signal_ok = test_signal();
+        st_report(vga, cursor_x, cursor_y, "SIGNAL", signal_ok);
+        bool service_ok = test_service();
+        st_report(vga, cursor_x, cursor_y, "SERVICE", service_ok);
+        bool proc_ok = test_process_info();
+        st_report(vga, cursor_x, cursor_y, "PROCINFO", proc_ok);
+        all_ok = all_ok && pipe_ok && mq_ok && futex_ok &&
+                 signal_ok && service_ok && proc_ok;
     }
 
     if (run_fs)

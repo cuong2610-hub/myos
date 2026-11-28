@@ -50,12 +50,22 @@ extern "C" unsigned int sys_write(
     unsigned int size
 )
 {
-    return user_syscall3(9, (unsigned int)fd, (unsigned int)buffer, size);
+    unsigned int result;
+    do
+    {
+        result = user_syscall3(9, (unsigned int)fd, (unsigned int)buffer, size);
+    } while (result == USER_SYSCALL_RESTART);
+    return result;
 }
 
 extern "C" int sys_read(int fd, void* buffer, unsigned int size)
 {
-    return (int)user_syscall3(10, (unsigned int)fd, (unsigned int)buffer, size);
+    unsigned int result;
+    do
+    {
+        result = user_syscall3(10, (unsigned int)fd, (unsigned int)buffer, size);
+    } while (result == USER_SYSCALL_RESTART);
+    return (int)result;
 }
 
 extern "C" int sys_open(const char* path, int flags)
@@ -81,6 +91,204 @@ extern "C" int sys_thread_create(unsigned int entry, unsigned int stack)
 extern "C" int sys_brk(unsigned int address)
 {
     return (int)user_syscall1(11, address);
+}
+
+extern "C" int sys_pipe(int fds[2])
+{
+    return (int)user_syscall1(17, (unsigned int)fds);
+}
+
+extern "C" int sys_mq_open(const char* name)
+{
+    return (int)user_syscall1(18, (unsigned int)name);
+}
+
+extern "C" int sys_mq_close(int fd)
+{
+    return (int)user_syscall1(19, (unsigned int)fd);
+}
+
+extern "C" int sys_mq_send(int fd, const void* data, unsigned int size)
+{
+    unsigned int result;
+    do
+    {
+        result = user_syscall3(
+            20,
+            (unsigned int)fd,
+            (unsigned int)data,
+            size
+        );
+    } while (result == USER_SYSCALL_RESTART);
+    return (int)result;
+}
+
+extern "C" int sys_mq_recv(int fd, void* data, unsigned int size)
+{
+    unsigned int result;
+    do
+    {
+        result = user_syscall3(
+            21,
+            (unsigned int)fd,
+            (unsigned int)data,
+            size
+        );
+    } while (result == USER_SYSCALL_RESTART);
+    return (int)result;
+}
+
+static unsigned int remaining_timeout_ms(
+    unsigned int start_ticks,
+    unsigned int timeout_ms
+)
+{
+    unsigned int elapsed = (sys_ticks() - start_ticks) * 10;
+    if (elapsed >= timeout_ms)
+    {
+        return 0;
+    }
+    return timeout_ms - elapsed;
+}
+
+extern "C" int sys_futex_wait(
+    unsigned int* address,
+    unsigned int expected,
+    unsigned int timeout_ms
+)
+{
+    unsigned int result;
+    if (timeout_ms == USER_WAIT_INFINITE)
+    {
+        do
+        {
+            result = user_syscall3(
+                22,
+                (unsigned int)address,
+                expected,
+                USER_WAIT_INFINITE
+            );
+        } while (result == USER_SYSCALL_RESTART);
+        return (int)result;
+    }
+
+    unsigned int start = sys_ticks();
+    for (;;)
+    {
+        result = user_syscall3(
+            22,
+            (unsigned int)address,
+            expected,
+            remaining_timeout_ms(start, timeout_ms)
+        );
+        if (result != USER_SYSCALL_RESTART)
+        {
+            return (int)result;
+        }
+        if (remaining_timeout_ms(start, timeout_ms) == 0)
+        {
+            return 0;
+        }
+    }
+}
+
+extern "C" int sys_futex_wake(unsigned int* address, unsigned int count)
+{
+    return (int)user_syscall2(23, (unsigned int)address, count);
+}
+
+extern "C" int sys_sigsend(unsigned int pid, unsigned int signal_number)
+{
+    return (int)user_syscall2(24, pid, signal_number);
+}
+
+extern "C" unsigned int sys_sigwait(
+    unsigned int set,
+    unsigned int timeout_ms,
+    unsigned int* out_signal
+)
+{
+    unsigned int result;
+    if (timeout_ms == USER_WAIT_INFINITE)
+    {
+        do
+        {
+            result = user_syscall3(
+                25,
+                set,
+                USER_WAIT_INFINITE,
+                (unsigned int)out_signal
+            );
+        } while (result == USER_SYSCALL_RESTART);
+        return result;
+    }
+
+    unsigned int start = sys_ticks();
+    for (;;)
+    {
+        result = user_syscall3(
+            25,
+            set,
+            remaining_timeout_ms(start, timeout_ms),
+            (unsigned int)out_signal
+        );
+        if (result != USER_SYSCALL_RESTART)
+        {
+            return result;
+        }
+        if (remaining_timeout_ms(start, timeout_ms) == 0)
+        {
+            return 0;
+        }
+    }
+}
+
+extern "C" unsigned int sys_sigprocmask(unsigned int mask)
+{
+    return user_syscall1(26, mask);
+}
+
+extern "C" unsigned int sys_sigpending()
+{
+    return user_syscall0(27);
+}
+
+extern "C" int sys_service_register(const char* name, int queue_fd)
+{
+    return (int)user_syscall2(
+        28,
+        (unsigned int)name,
+        (unsigned int)queue_fd
+    );
+}
+
+extern "C" int sys_service_lookup(
+    const char* name,
+    unsigned int* pid,
+    unsigned int* queue_id
+)
+{
+    return (int)user_syscall3(
+        29,
+        (unsigned int)name,
+        (unsigned int)pid,
+        (unsigned int)queue_id
+    );
+}
+
+extern "C" int sys_service_unregister(const char* name)
+{
+    return (int)user_syscall1(30, (unsigned int)name);
+}
+
+extern "C" int sys_process_info(unsigned int pid, UserProcessInfo* info)
+{
+    return (int)user_syscall2(31, pid, (unsigned int)info);
+}
+
+extern "C" int sys_set_priority(unsigned int pid, unsigned int priority)
+{
+    return (int)user_syscall2(32, pid, priority);
 }
 
 unsigned int getpid()
