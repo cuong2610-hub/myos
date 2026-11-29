@@ -16,6 +16,7 @@
 #include "fs/ustar.h"
 #include "fs/vfs.h"
 #include "fs/initrd.h"
+#include "fs/fat16.h"
 #include "fs/elf.h"
 #include "ipc/futex.h"
 #include "ipc/mqueue.h"
@@ -1547,6 +1548,87 @@ static bool test_process_info()
     return ok && exited && free_memory_pages == free_before;
 }
 
+static bool test_fat16()
+{
+    if (!fat16_is_mounted())
+    {
+        return false;
+    }
+
+    const char* path = "/disk/SELFTEST.TXT";
+    const char* dir = "/disk/TESTDIR";
+    const char content[] = "FAT16_SELFTEST_OK";
+    const unsigned int length = sizeof(content) - 1;
+
+    // A leftover from an interrupted run must not fail this one.
+    vfs_unlink(dir);
+    vfs_unlink(path);
+
+    bool ok = vfs_write_file(path, content, length);
+
+    VfsStat stat;
+    if (!ok || !vfs_stat(path, &stat) ||
+        stat.type != VFS_NODE_FILE || stat.size != length)
+    {
+        ok = false;
+    }
+
+    if (ok)
+    {
+        int handle = vfs_open(path);
+        if (handle < 0)
+        {
+            ok = false;
+        }
+        else
+        {
+            char buffer[32];
+            int bytes = vfs_read(handle, buffer, sizeof(buffer));
+            vfs_close(handle);
+
+            if (bytes != (int)length)
+            {
+                ok = false;
+            }
+            else
+            {
+                for (unsigned int i = 0; i < length; i++)
+                {
+                    if (buffer[i] != content[i])
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!vfs_mkdir(dir))
+    {
+        ok = false;
+    }
+    if (!vfs_stat(dir, &stat) || stat.type != VFS_NODE_DIR)
+    {
+        ok = false;
+    }
+    if (!vfs_unlink(dir))
+    {
+        ok = false;
+    }
+
+    if (!vfs_unlink(path))
+    {
+        ok = false;
+    }
+    if (vfs_stat(path, &stat))
+    {
+        ok = false;
+    }
+
+    return ok;
+}
+
 bool run_selftest_suite(
     volatile unsigned char* vga,
     int& cursor_x,
@@ -1571,7 +1653,7 @@ bool run_selftest_suite(
         return false;
     }
 
-    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.3 self-tests...\n", COLOR_CYAN);
+    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.4 self-tests...\n", COLOR_CYAN);
 
     bool all_ok = true;
 
@@ -1643,6 +1725,18 @@ bool run_selftest_suite(
         bool initrd_ok = test_initrd();
         st_report(vga, cursor_x, cursor_y, "INITRD", initrd_ok);
         all_ok = all_ok && ustar_ok && vfs_ok && initrd_ok;
+
+        if (fat16_is_mounted())
+        {
+            bool fat_ok = test_fat16();
+            st_report(vga, cursor_x, cursor_y, "FAT16", fat_ok);
+            all_ok = all_ok && fat_ok;
+        }
+        else
+        {
+            print(vga, cursor_x, cursor_y,
+                  "[TEST] FAT16: SKIP (no disk)\n", COLOR_YELLOW);
+        }
     }
 
     if (all_ok)

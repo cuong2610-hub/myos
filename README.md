@@ -1,4 +1,4 @@
-# MyOS (v2.9.3)
+# MyOS (v2.9.4)
 
 A freestanding 32-bit x86 Protected Mode operating system kernel written in C++ and NASM assembly, built for QEMU and MSYS2 UCRT64.
 
@@ -41,9 +41,15 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
   - **Signals** (`src/kernel/signal.cpp`): process-wide pending/blocked masks with cooperative `sigwait()` delivery. Fatal signals terminate a process unless a thread explicitly registered interest; `SIGCHLD` notifies a parent on child exit.
   - **Service registry** (`src/kernel/service.cpp`): named services mapping a name to a PID and message-queue ID. Services are removed automatically when their process exits. `/bin/ipcserver` and `/bin/ipcclient` demonstrate cross-process discovery, notification, and request/reply.
 - **Initrd & Virtual File System (`src/fs/`, `initrd/`)**
-  - `VFS` layer supporting up to 4 mount points and 16 open file handles (`vfs_open`, `vfs_read`, `vfs_close`, `vfs_seek`, `vfs_readdir`, `vfs_stat`).
+  - `VFS` layer supporting up to 4 mount points and 16 open file handles (`vfs_open`, `vfs_read`, `vfs_close`, `vfs_seek`, `vfs_readdir`, `vfs_stat`, `vfs_write_file`, `vfs_unlink`, `vfs_mkdir`).
   - Read-only `USTAR` parser validating `ustar` headers, checksums, octal fields, and rejecting malformed sizes or `..` path traversal.
   - `initrd.tar` packed from `initrd/` at build time and mounted at `/` during boot.
+- **Storage (`src/drivers/ata.cpp`, `src/fs/mbr.cpp`, `src/fs/fat16.cpp`)**
+  - ATA PIO driver (LBA28) for primary/secondary master and slave, with `IDENTIFY`, 512-byte sector read/write, and interrupt-safe transfers.
+  - MBR primary partition parser (`0x01`/`0x04`/`0x06`/`0x0E` FAT16 types).
+  - Read/write FAT16 driver: BPB validation, FAT chain allocation/free, fixed and subdirectory traversal, 8.3 names, file create/truncate/delete, and `mkdir`.
+  - The first FAT16 primary partition on any ATA drive is mounted at `/disk`.
+  - `tools/mkfat16.cpp` builds a 16 MiB MBR + FAT16 `disk.img` at build time; QEMU attaches it as the primary slave.
 
 ---
 
@@ -96,12 +102,12 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
 │   └── ipcclient.cpp
 ├── tools/
 │   ├── elfwrap.cpp            # Flat binary -> ELF32 ET_EXEC wrapper
+│   ├── mkfat16.cpp            # MBR + FAT16 disk image builder
 │   └── serial-test.sh         # Headless COM1 TCP automated shell & self-test runner
 └── src/
     ├── arch/                  # GDT/TSS, IDT + 8259 PIC, port I/O & CPU/IRQ helpers
-    ├── drivers/               # VGA scrollback console, COM1 serial, PS/2 keyboard & mouse, PIT
-    ├── fs/                    # USTAR parser, VFS layer, ELF32 loader, initrd mount,
-│                              #   shared FD table (fdtable)
+    ├── drivers/               # VGA console, COM1, PS/2 keyboard & mouse, PIT, ATA PIO
+    ├── fs/                    # USTAR, VFS, ELF32 loader, initrd, MBR, FAT16, fdtable
     ├── ipc/                   # Wait queues, pipes, message queues, futexes
     ├── kernel/                # _start entry, shell, console, syscall dispatch,
 │                              #   signals, service registry, selftests
@@ -133,15 +139,17 @@ Standard Unix utilities (`bash`, `tar`, `dd`, `cat`, `rm`, `grep`, `timeout`) ar
 ## Build, Run & Test
 
 ```bash
-make              # Build userland ELFs, boot/stage2/kernel, initrd.tar -> os-image.bin
+make              # Build userland ELFs, boot/stage2/kernel, initrd.tar, disk.img -> os-image.bin
 make run          # Boot os-image.bin in QEMU with a VGA window
 make run-serial   # Boot in QEMU with COM1 attached to stdio
 make test         # Run both test-boot and test-shell
 make test-boot    # Headless boot smoke test verifying serial.log
-make test-shell   # Headless COM1 shell, VFS, Ring 3, and selftest suite (tools/serial-test.sh)
+make test-shell   # Headless COM1 shell, VFS, ATA/FAT16, Ring 3, and selftest suite
 make debug        # Run QEMU logging interrupts and CPU resets to qemu.log
-make clean        # Remove build/, object/dependency files, binaries, tarballs, and logs
+make clean        # Remove build/, object/dependency files, binaries, tarballs, disk.img, and logs
 ```
+
+`make` also generates `disk.img` (16 MiB MBR + FAT16) and every QEMU target attaches it as the primary IDE slave. Override the size with `make DISK_MB=32`; the FAT16 cluster range requires roughly 8–512 MiB.
 
 Toolchain variables (`CXX`, `NASM`, `LD`, `OBJCOPY`, `TAR`, `QEMU`, `QEMU_FLAGS`) can be overridden on the `make` command line, for example:
 
@@ -157,7 +165,7 @@ make test QEMU=/path/to/qemu-system-i386
 | :--- | :--- | :--- |
 | **General** | `help` | List available commands |
 | | `clear`, `cls` | Clear the VGA screen |
-| | `about`, `ver` | Display OS and kernel version (`MyOS v2.9.3`) |
+| | `about`, `ver` | Display OS and kernel version (`MyOS v2.9.4`) |
 | | `ticks`, `uptime` | Show PIT tick count (`100 Hz`) and uptime in seconds |
 | | `mouse` | Show PS/2 mouse presence, coordinates, wheel, and buttons |
 | | `echo <text>` | Print text to the console |
@@ -178,6 +186,10 @@ make test QEMU=/path/to/qemu-system-i386
 | **Filesystem** | `ls [dir]` | List directory entries in the VFS (defaults to `/`) |
 | | `cat <file>` | Print contents of a file from the VFS |
 | | `fsinfo` | Display `initrd` boot metadata, VFS mounts, and open handle count |
+| | `disk` | Show ATA drives, FAT16 mount, partition LBA, and free space |
+| | `mkfile <path> [text]` | Create or overwrite a file (write support is FAT16 `/disk`) |
+| | `mkdir <path>` | Create a FAT16 directory |
+| | `rm <path>` | Remove a FAT16 file or empty directory |
 | **Diagnostics** | `selftest [suite]` | Run built-in kernel self-tests (`all`, `mem`, `sched`, `user`, `elf`, `input`, `fs`, `ipc`) |
 
 ### `selftest` Suites
@@ -187,7 +199,7 @@ make test QEMU=/path/to/qemu-system-i386
 - `user`: `RING3` (syscall pointer validation + Ring 3 `#PF` fault isolation)
 - `elf`: `ELF` (loader validation, execution, and fault cleanup) and `THREAD` (shared address-space threads)
 - `input`: `INPUT_IRQ`
-- `fs`: `USTAR`, `VFS`, `INITRD`
+- `fs`: `USTAR`, `VFS`, `INITRD`, and `FAT16` (write/read/stat/mkdir/delete round-trip when a disk is attached)
 - `ipc`: `PIPE`, `MQUEUE`, `FUTEX`, `SIGNAL`, `SERVICE`, `PROCINFO`
 
 ---
@@ -236,7 +248,7 @@ Blocking calls (`read`, `mq_send`, `mq_recv`, `futex_wait`, `sigwait`) may retur
 ## Known Limitations
 
 - **Static ELF32 userland**: Programs are single-segment `ET_EXEC` images linked at `0x02000000` with no dynamic linker, shared libraries, or `elf_i386` runtime support. Userland is built as a PE image and wrapped into ELF32 at build time.
-- **Read-only RAM filesystem**: Only the `USTAR` `initrd` is supported; there is no persistent disk driver (ATA/AHCI/NVMe) or writable filesystem yet.
+- **Two filesystems, one writable**: `/` is a read-only in-RAM `USTAR` initrd; `/disk` is a writable FAT16 partition on the QEMU ATA disk. FAT32, AHCI, GPT, and hot-plug are not implemented yet, and FAT16 names are limited to 8.3 (no LFN).
 - **Image size bounds**: `initrd.tar` is capped at `983,040` bytes (`0x00110000..0x00200000`), and the kernel plus `.bss` and the 128 KiB PMM bitmap must fit below `0x00088000`.
 - **Page-granular heap**: `kmalloc()` allocates whole 4 KiB pages within a 1023-page (~4 MiB) virtual window.
 - **Static task slots & uniprocessor**: Maximum of 16 concurrent tasks; single-core x86 only (8259 PIC, no APIC/SMP).

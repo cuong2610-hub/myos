@@ -6,6 +6,7 @@ build/
 *.elf
 *.s
 *.tar
+disk.img
 
 # Runtime logs and debug captures
 *.log
@@ -21,3 +22,6 @@ shot.ppm
 
 # Agent/tool state
 .qwen/
+.claude/
+CLAUDE.md
+graphify-out/

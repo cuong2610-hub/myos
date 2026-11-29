@@ -1,0 +1,20 @@
+#pragma once
+
+#define ATA_MAX_DRIVES 4
+#define ATA_MODEL_LEN  41
+
+struct AtaDriveInfo
+{
+    bool present;
+    unsigned int size_sectors;
+    char model[ATA_MODEL_LEN];
+};
+
+// Probes primary/secondary master+slave. Safe to call more than once.
+bool ata_init();
+
+const AtaDriveInfo* ata_get_drive(int index);
+
+// LBA28 PIO transfers. `count` is 1..255 sectors of 512 bytes.
+bool ata_read_sectors(int drive, unsigned int lba, unsigned char count, void* buffer);
+bool ata_write_sectors(int drive, unsigned int lba, unsigned char count, const void* buffer);

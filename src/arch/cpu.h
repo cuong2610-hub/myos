@@ -12,6 +12,34 @@ static inline void outb(unsigned short port, unsigned char value)
     asm volatile("outb %0, %1" : : "a"(value), "Nd"(port));
 }
 
+static inline unsigned short inw(unsigned short port)
+{
+    unsigned short value;
+    asm volatile("inw %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline void outw(unsigned short port, unsigned short value)
+{
+    asm volatile("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline void insw(unsigned short port, void* buffer, unsigned int words)
+{
+    asm volatile("rep insw"
+                 : "+D"(buffer), "+c"(words)
+                 : "d"(port)
+                 : "memory");
+}
+
+static inline void outsw(unsigned short port, const void* buffer, unsigned int words)
+{
+    asm volatile("rep outsw"
+                 : "+S"(buffer), "+c"(words)
+                 : "d"(port)
+                 : "memory");
+}
+
 static inline unsigned int read_cr0()
 {
     unsigned int value;

@@ -518,6 +518,104 @@ bool vfs_stat(const char* path, VfsStat* out_stat)
     return ok;
 }
 
+bool vfs_write_file(const char* path, const void* data, unsigned int size)
+{
+    if (path == 0 || (size > 0 && data == 0))
+    {
+        return false;
+    }
+
+    char norm_path[VFS_MAX_PATH];
+    if (!vfs_normalize_path(path, norm_path, VFS_MAX_PATH))
+    {
+        return false;
+    }
+
+    unsigned int flags = irq_save();
+
+    char rel_path[VFS_MAX_PATH];
+    int mount_idx = find_mount_for_path(norm_path, rel_path, VFS_MAX_PATH);
+    if (mount_idx < 0 || mounts[mount_idx].ops->write_file == 0)
+    {
+        irq_restore(flags);
+        return false;
+    }
+
+    bool ok = mounts[mount_idx].ops->write_file(
+        mounts[mount_idx].fs_ctx,
+        rel_path,
+        data,
+        size
+    );
+
+    irq_restore(flags);
+    return ok;
+}
+
+bool vfs_unlink(const char* path)
+{
+    if (path == 0)
+    {
+        return false;
+    }
+
+    char norm_path[VFS_MAX_PATH];
+    if (!vfs_normalize_path(path, norm_path, VFS_MAX_PATH))
+    {
+        return false;
+    }
+
+    unsigned int flags = irq_save();
+
+    char rel_path[VFS_MAX_PATH];
+    int mount_idx = find_mount_for_path(norm_path, rel_path, VFS_MAX_PATH);
+    if (mount_idx < 0 || mounts[mount_idx].ops->unlink == 0)
+    {
+        irq_restore(flags);
+        return false;
+    }
+
+    bool ok = mounts[mount_idx].ops->unlink(
+        mounts[mount_idx].fs_ctx,
+        rel_path
+    );
+
+    irq_restore(flags);
+    return ok;
+}
+
+bool vfs_mkdir(const char* path)
+{
+    if (path == 0)
+    {
+        return false;
+    }
+
+    char norm_path[VFS_MAX_PATH];
+    if (!vfs_normalize_path(path, norm_path, VFS_MAX_PATH))
+    {
+        return false;
+    }
+
+    unsigned int flags = irq_save();
+
+    char rel_path[VFS_MAX_PATH];
+    int mount_idx = find_mount_for_path(norm_path, rel_path, VFS_MAX_PATH);
+    if (mount_idx < 0 || mounts[mount_idx].ops->mkdir == 0)
+    {
+        irq_restore(flags);
+        return false;
+    }
+
+    bool ok = mounts[mount_idx].ops->mkdir(
+        mounts[mount_idx].fs_ctx,
+        rel_path
+    );
+
+    irq_restore(flags);
+    return ok;
+}
+
 unsigned int vfs_open_count()
 {
     unsigned int flags = irq_save();

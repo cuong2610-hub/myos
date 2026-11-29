@@ -14,6 +14,8 @@
 #include "sched/task.h"
 #include "fs/vfs.h"
 #include "fs/initrd.h"
+#include "fs/fat16.h"
+#include "drivers/ata.h"
 #include "lib/string.h"
 #include "user/demo.h"
 
@@ -376,6 +378,199 @@ static void shell_cmd_fsinfo(
     print_number(vga, cursor_x, cursor_y, VFS_MAX_OPEN_FILES, COLOR_YELLOW);
     print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
 }
+
+static void shell_cmd_disk(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y
+)
+{
+    print(vga, cursor_x, cursor_y, "\nATA & Disk Info\n", COLOR_CYAN);
+
+    for (int i = 0; i < ATA_MAX_DRIVES; i++)
+    {
+        const AtaDriveInfo* drive = ata_get_drive(i);
+        if (drive == 0 || !drive->present)
+        {
+            continue;
+        }
+
+        print(vga, cursor_x, cursor_y, "  hd", COLOR_WHITE);
+        print_number(vga, cursor_x, cursor_y, (unsigned int)i, COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, ": ", COLOR_WHITE);
+        print(vga, cursor_x, cursor_y, drive->model, COLOR_GREEN);
+        print(vga, cursor_x, cursor_y, " (", COLOR_WHITE);
+        print_number(
+            vga, cursor_x, cursor_y,
+            drive->size_sectors / 2048, COLOR_YELLOW
+        );
+        print(vga, cursor_x, cursor_y, " MiB)\n", COLOR_WHITE);
+    }
+
+    Fat16DiskInfo info;
+    if (!fat16_get_disk_info(&info))
+    {
+        print(vga, cursor_x, cursor_y, "FAT16: ", COLOR_WHITE);
+        print(
+            vga, cursor_x, cursor_y,
+            fat16_status_string(fat16_get_status()), COLOR_RED
+        );
+        print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+        return;
+    }
+
+    print(vga, cursor_x, cursor_y, "FAT16 mounted at /disk\n", COLOR_GREEN);
+    print(vga, cursor_x, cursor_y, "  drive      : hd", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, (unsigned int)info.drive, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, " partition @ LBA ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, info.part_lba, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n  size       : ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, info.total_sectors / 2, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, " KiB, cluster ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, info.cluster_bytes, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, " B\n  free       : ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, info.free_bytes, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, " bytes\n", COLOR_WHITE);
+}
+
+static bool shell_split_mkfile(
+    const char* command,
+    char* path,
+    unsigned int path_size,
+    const char*& text
+)
+{
+    if (!string_starts_with(command, "mkfile "))
+    {
+        return false;
+    }
+
+    const char* p = command + 7;
+    while (*p == ' ')
+    {
+        p++;
+    }
+
+    unsigned int len = 0;
+    while (*p != '\0' && *p != ' ')
+    {
+        if (len + 1 >= path_size)
+        {
+            return false;
+        }
+        path[len++] = *p++;
+    }
+    path[len] = '\0';
+
+    while (*p == ' ')
+    {
+        p++;
+    }
+    text = p;
+
+    return len > 0;
+}
+
+static void shell_cmd_mkfile(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    const char* command
+)
+{
+    char token[VFS_MAX_PATH];
+    const char* text = 0;
+
+    if (!shell_split_mkfile(command, token, VFS_MAX_PATH, text))
+    {
+        print(vga, cursor_x, cursor_y,
+              "\nUsage: mkfile <path> [text]\n", COLOR_RED);
+        return;
+    }
+
+    char path[VFS_MAX_PATH];
+    if (!resolve_shell_path(token, path, VFS_MAX_PATH))
+    {
+        print(vga, cursor_x, cursor_y, "\nmkfile: bad path\n", COLOR_RED);
+        return;
+    }
+
+    unsigned int size = 0;
+    while (text[size] != '\0')
+    {
+        size++;
+    }
+
+    if (!vfs_write_file(path, text, size))
+    {
+        print(vga, cursor_x, cursor_y, "\nmkfile: '", COLOR_RED);
+        print(vga, cursor_x, cursor_y, path, COLOR_RED);
+        print(vga, cursor_x, cursor_y, "': write failed\n", COLOR_RED);
+        return;
+    }
+
+    print(vga, cursor_x, cursor_y, "\nWrote ", COLOR_GREEN);
+    print_number(vga, cursor_x, cursor_y, size, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, " bytes to ", COLOR_GREEN);
+    print(vga, cursor_x, cursor_y, path, COLOR_GREEN);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+}
+
+static void shell_cmd_unlink(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    const char* command
+)
+{
+    char path[VFS_MAX_PATH];
+    if (!string_starts_with(command, "rm ") ||
+        !resolve_shell_path(command + 3, path, VFS_MAX_PATH))
+    {
+        print(vga, cursor_x, cursor_y, "\nUsage: rm <path>\n", COLOR_RED);
+        return;
+    }
+
+    if (!vfs_unlink(path))
+    {
+        print(vga, cursor_x, cursor_y, "\nrm: '", COLOR_RED);
+        print(vga, cursor_x, cursor_y, path, COLOR_RED);
+        print(vga, cursor_x, cursor_y, "': cannot remove\n", COLOR_RED);
+        return;
+    }
+
+    print(vga, cursor_x, cursor_y, "\nRemoved ", COLOR_GREEN);
+    print(vga, cursor_x, cursor_y, path, COLOR_GREEN);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+}
+
+static void shell_cmd_mkdir(
+    volatile unsigned char* vga,
+    int& cursor_x,
+    int& cursor_y,
+    const char* command
+)
+{
+    char path[VFS_MAX_PATH];
+    if (!string_starts_with(command, "mkdir ") ||
+        !resolve_shell_path(command + 6, path, VFS_MAX_PATH))
+    {
+        print(vga, cursor_x, cursor_y, "\nUsage: mkdir <path>\n", COLOR_RED);
+        return;
+    }
+
+    if (!vfs_mkdir(path))
+    {
+        print(vga, cursor_x, cursor_y, "\nmkdir: '", COLOR_RED);
+        print(vga, cursor_x, cursor_y, path, COLOR_RED);
+        print(vga, cursor_x, cursor_y, "': cannot create\n", COLOR_RED);
+        return;
+    }
+
+    print(vga, cursor_x, cursor_y, "\nCreated directory ", COLOR_GREEN);
+    print(vga, cursor_x, cursor_y, path, COLOR_GREEN);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+}
 const char* task_state_name(TaskState state)
 {
     if (state == TASK_READY) return "READY";
@@ -609,6 +804,38 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
+            "  disk   Show ATA drives & FAT16 volume\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  mkfile Write a file: mkfile <path> [text]\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  mkdir  Create a directory\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
+            "  rm     Remove a file or empty directory\n",
+            COLOR_WHITE
+        );
+
+        print(
+            vga,
+            cursor_x,
+            cursor_y,
             "  echo   Print text\n",
             COLOR_WHITE
         );
@@ -636,7 +863,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS v2.9.3\n",
+            "\nMyOS v2.9.4\n",
             COLOR_CYAN
         );
 
@@ -705,7 +932,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS kernel v2.9.3\n",
+            "\nMyOS kernel v2.9.4\n",
             COLOR_CYAN
         );
 
@@ -1492,6 +1719,30 @@ void run_command(
     if (string_equal(command, "fsinfo"))
     {
         shell_cmd_fsinfo(vga, cursor_x, cursor_y);
+        return;
+    }
+
+    if (string_equal(command, "disk"))
+    {
+        shell_cmd_disk(vga, cursor_x, cursor_y);
+        return;
+    }
+
+    if (string_starts_with(command, "mkfile "))
+    {
+        shell_cmd_mkfile(vga, cursor_x, cursor_y, command);
+        return;
+    }
+
+    if (string_starts_with(command, "rm "))
+    {
+        shell_cmd_unlink(vga, cursor_x, cursor_y, command);
+        return;
+    }
+
+    if (string_starts_with(command, "mkdir "))
+    {
+        shell_cmd_mkdir(vga, cursor_x, cursor_y, command);
         return;
     }
 

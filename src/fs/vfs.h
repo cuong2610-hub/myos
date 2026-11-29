@@ -58,6 +58,15 @@ struct VfsFilesystemOps
     );
     unsigned int (*entry_count)(void* fs_ctx);
     unsigned int (*total_bytes)(void* fs_ctx);
+    // Optional write support. Read-only filesystems leave these null.
+    bool (*write_file)(
+        void* fs_ctx,
+        const char* rel_path,
+        const void* data,
+        unsigned int size
+    );
+    bool (*unlink)(void* fs_ctx, const char* rel_path);
+    bool (*mkdir)(void* fs_ctx, const char* rel_path);
 };
 
 void vfs_init();
@@ -71,6 +80,9 @@ int vfs_close(int handle);
 int vfs_seek(int handle, unsigned int offset);
 int vfs_readdir(const char* path, VfsDirEntry* entries, int max_entries);
 bool vfs_stat(const char* path, VfsStat* out_stat);
+bool vfs_write_file(const char* path, const void* data, unsigned int size);
+bool vfs_unlink(const char* path);
+bool vfs_mkdir(const char* path);
 
 unsigned int vfs_open_count();
 unsigned int vfs_mount_count();

@@ -150,7 +150,10 @@ const VfsFilesystemOps ustar_vfs_ops = {
     ustar_vfs_stat,
     ustar_vfs_readdir,
     ustar_vfs_entry_count,
-    ustar_vfs_total_bytes
+    ustar_vfs_total_bytes,
+    0,
+    0,
+    0
 };
 
 } // namespace

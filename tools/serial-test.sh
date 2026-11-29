@@ -17,6 +17,7 @@ rm -f "$LOG"
 
 "$QEMU_BIN" \
     -drive format=raw,file=os-image.bin \
+    -drive format=raw,file=disk.img,if=ide,index=1 \
     -no-reboot -no-shutdown -display none -monitor none \
     -serial "tcp:127.0.0.1:${PORT},server" \
     >/dev/null 2>&1 &
@@ -91,6 +92,19 @@ send_cmd "ls /bin" 1
 send_cmd "cat hello.txt" 1
 send_cmd "cat readme.txt" 1
 send_cmd "cat /missing.txt" 1
+send_cmd "disk" 1
+send_cmd "ls /disk" 1
+send_cmd "mkfile /disk/note.txt hello_fat16" 1
+send_cmd "cat /disk/note.txt" 1
+send_cmd "rm /disk/note.txt" 1
+send_cmd "cat /disk/note.txt" 1
+send_cmd "disk" 1
+send_cmd "mkfile /disk/second.txt two" 1
+send_cmd "cat /disk/second.txt" 1
+send_cmd "rm /disk/second.txt" 1
+send_cmd "mkdir /disk/TMPDIR" 1
+send_cmd "ls /disk/TMPDIR" 1
+send_cmd "rm /disk/TMPDIR" 1
 send_cmd "usertest" 2
 send_cmd "exec /bin/hello" 3
 send_cmd "exec /bin/thread" 3
@@ -125,9 +139,9 @@ check_absent()
     fi
 }
 
-check_present "MyOS v2.9.3" "boot banner"
+check_present "MyOS v2.9.4" "boot banner"
 check_present "Available commands:" "help output"
-check_present "MyOS kernel v2.9.3" "ver output"
+check_present "MyOS kernel v2.9.4" "ver output"
 check_present "kfree: OK" "heap command output"
 check_present "Mapped virtual 0x40000000" "map command output"
 check_present "Unmapped 0x40000000" "unmap command output"
@@ -156,8 +170,17 @@ check_present "/ -> ustar" "fsinfo VFS root mount"
 check_present "hello.txt" "ls hello.txt output"
 check_present "readme.txt" "ls readme.txt output"
 check_present "Hello from MyOS initrd filesystem!" "cat hello.txt output"
-check_present "MyOS v2.9.3 - Initrd Filesystem" "cat readme.txt output"
+check_present "MyOS v2.9.4 - Initrd Filesystem" "cat readme.txt output"
 check_present "cat: '/missing.txt': file not found" "missing file error output"
+check_present "Disk: FAT16 mounted at /disk" "FAT16 boot mount"
+check_present "FAT16 mounted at /disk" "disk command output"
+check_present "Wrote 11 bytes to /disk/note.txt" "mkfile command output"
+check_present "Wrote 3 bytes to /disk/second.txt" "second mkfile after rm"
+check_present "Created directory /disk/TMPDIR" "mkdir command output"
+check_present "Removed /disk/TMPDIR" "rm directory command output"
+check_present "Removed /disk/note.txt" "rm command output"
+check_present "cat: '/disk/note.txt': file not found" "rm removed the file"
+check_present "\[TEST\] FAT16: PASS" "FAT16 write/read self-test"
 check_present "Hello from /bin/hello (ELF32 Ring 3)!" "exec /bin/hello output"
 check_present "\[exit 0\]" "exec /bin/hello exit status"
 check_present "THREAD_OK" "exec /bin/thread output"

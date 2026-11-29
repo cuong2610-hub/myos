@@ -29,6 +29,17 @@ v3.0 – Storage & 64-bit Architecture
 •	UEFI boot.
 •	Long mode.
 •	Mở rộng địa chỉ bộ nhớ.
+
+Đã triển khai (v2.9.4):
+•	ATA PIO (LBA28) đọc/ghi sector trên primary/secondary master+slave.
+•	MBR primary partition parser.
+•	FAT16 đọc/ghi: tạo/ghi đè/xóa file, mkdir, duyệt thư mục con, mount tại /disk.
+•	VFS có API ghi: write_file, unlink, mkdir.
+•	Ảnh đĩa MBR+FAT16 16 MiB sinh lúc build (tools/mkfat16.cpp).
+
+Còn lại của v3.0:
+•	FAT32, AHCI, GPT.
+•	x86_64 long mode, UEFI boot, mở rộng địa chỉ bộ nhớ.
 Tại sao phải chuyển 64-bit?
 MyOS hiện tại là hệ điều hành 32-bit. Nếu muốn hướng tới máy tính hiện đại, hỗ trợ bộ nhớ lớn và phần cứng mới, x86_64 nên được triển khai sớm, trước khi hệ sinh thái ứng dụng phát triển quá nhiều.
 Tôi khuyên giữ bản 32-bit ổn định trong một nhánh riêng để không mất thành quả hiện tại.

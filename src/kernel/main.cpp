@@ -12,6 +12,7 @@
 #include "mm/paging.h"
 #include "sched/task.h"
 #include "fs/initrd.h"
+#include "fs/fat16.h"
 #include "fs/vfs.h"
 #include "kernel/shell.h"
 #include "kernel/console.h"
@@ -75,7 +76,7 @@ extern "C" void _start()
         vga,
         cursor_x,
         cursor_y,
-        "              MyOS v2.9.3\n",
+        "              MyOS v2.9.4\n",
         COLOR_GREEN
     );
     print(
@@ -113,6 +114,9 @@ extern "C" void _start()
     print(vga, cursor_x, cursor_y, "Boot: initrd & VFS...\n", COLOR_WHITE);
     bool initrd_ok = init_initrd_vfs();
 
+    print(vga, cursor_x, cursor_y, "Boot: ATA & FAT16...\n", COLOR_WHITE);
+    bool disk_ok = fat16_init();
+
     print(vga, cursor_x, cursor_y, "Boot: tasks...\n", COLOR_WHITE);
     init_tasks();
 
@@ -136,6 +140,23 @@ extern "C" void _start()
         print(vga, cursor_x, cursor_y, "Initrd unavailable (", COLOR_RED);
         print(vga, cursor_x, cursor_y, initrd_status_string(initrd->status), COLOR_RED);
         print(vga, cursor_x, cursor_y, ").\n", COLOR_RED);
+    }
+
+    if (disk_ok)
+    {
+        Fat16DiskInfo disk;
+        fat16_get_disk_info(&disk);
+        print(vga, cursor_x, cursor_y, "Disk: FAT16 mounted at /disk (", COLOR_WHITE);
+        print_number(vga, cursor_x, cursor_y, disk.total_sectors / 2, COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, " KiB, ", COLOR_WHITE);
+        print_number(vga, cursor_x, cursor_y, disk.free_bytes, COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, " bytes free).\n", COLOR_WHITE);
+    }
+    else
+    {
+        print(vga, cursor_x, cursor_y, "Disk: no FAT16 volume (", COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, fat16_status_string(fat16_get_status()), COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, ").\n", COLOR_YELLOW);
     }
     print(vga, cursor_x, cursor_y, "Type 'help' to see commands.\n\n", COLOR_WHITE);
 

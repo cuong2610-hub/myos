@@ -1,0 +1,260 @@
+#include "drivers/ata.h"
+#include "arch/cpu.h"
+
+namespace
+{
+
+struct AtaBus
+{
+    unsigned short io;
+    unsigned short ctrl;
+};
+
+const AtaBus ata_buses[2] = {
+    { 0x1F0, 0x3F6 },
+    { 0x170, 0x376 }
+};
+
+AtaDriveInfo ata_drives[ATA_MAX_DRIVES];
+bool ata_ready = false;
+
+void ata_delay_400ns(unsigned short ctrl)
+{
+    for (int i = 0; i < 4; i++)
+    {
+        (void)inb(ctrl);
+    }
+}
+
+// Waits for BSY to clear. Unlike ata_wait(), a latched ERR from an earlier
+// command is ignored; issuing the next command clears it.
+bool ata_wait_idle(unsigned short ctrl)
+{
+    for (unsigned int spin = 0; spin < 4000000U; spin++)
+    {
+        unsigned char status = inb(ctrl);
+        if ((status & 0x80) == 0)
+        {
+            return status != 0xFF;
+        }
+    }
+    return false;
+}
+
+// Polls the alternate status register until the drive leaves BSY and reaches
+// the requested status bits. Returns false on error or timeout.
+bool ata_wait(unsigned short ctrl, unsigned char want)
+{
+    for (unsigned int spin = 0; spin < 4000000U; spin++)
+    {
+        unsigned char status = inb(ctrl);
+        if ((status & 0x80) == 0 && (status & want) == want)
+        {
+            return true;
+        }
+        if (status & 0x01)
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool ata_select(int drive)
+{
+    unsigned short io = ata_buses[drive / 2].io;
+    unsigned short ctrl = ata_buses[drive / 2].ctrl;
+
+    outb(io + 6, (unsigned char)(0xE0 | ((drive & 1) << 4)));
+    ata_delay_400ns(ctrl);
+
+    // Floating bus reads 0xFF when no drive answers.
+    return inb(ctrl) != 0xFF;
+}
+
+void ata_identify(int drive)
+{
+    AtaDriveInfo* info = &ata_drives[drive];
+    info->present = false;
+    info->size_sectors = 0;
+    info->model[0] = '\0';
+
+    if (!ata_select(drive))
+    {
+        return;
+    }
+
+    unsigned short io = ata_buses[drive / 2].io;
+    unsigned short ctrl = ata_buses[drive / 2].ctrl;
+
+    outb(io + 2, 0);
+    outb(io + 3, 0);
+    outb(io + 4, 0);
+    outb(io + 5, 0);
+    outb(io + 7, 0xEC);
+
+    unsigned char status = inb(ctrl);
+    if (status == 0)
+    {
+        return;
+    }
+
+    if (!ata_wait(ctrl, 0))
+    {
+        return;
+    }
+
+    // Non-zero LBA mid/high after IDENTIFY means ATAPI/SATA, not plain ATA.
+    if (inb(io + 4) != 0 || inb(io + 5) != 0)
+    {
+        return;
+    }
+
+    if (!ata_wait(ctrl, 0x08))
+    {
+        return;
+    }
+
+    unsigned short words[256];
+    insw(io, words, 256);
+
+    info->present = true;
+    info->size_sectors =
+        ((unsigned int)words[61] << 16) | (unsigned int)words[60];
+
+    for (int i = 0; i < 20; i++)
+    {
+        unsigned short word = words[27 + i];
+        info->model[i * 2] = (char)(word >> 8);
+        info->model[i * 2 + 1] = (char)(word & 0xFF);
+    }
+    info->model[40] = '\0';
+
+    // Trim trailing spaces from the fixed-width ATA string.
+    for (int i = 39; i >= 0; i--)
+    {
+        if (info->model[i] == ' ')
+        {
+            info->model[i] = '\0';
+        }
+        else
+        {
+            break;
+        }
+    }
+}
+
+bool ata_transfer(
+    int drive,
+    unsigned int lba,
+    unsigned char count,
+    void* buffer,
+    bool write
+)
+{
+    if (!ata_ready || drive < 0 || drive >= ATA_MAX_DRIVES ||
+        !ata_drives[drive].present || count == 0 || buffer == 0)
+    {
+        return false;
+    }
+
+    unsigned short io = ata_buses[drive / 2].io;
+    unsigned short ctrl = ata_buses[drive / 2].ctrl;
+
+    unsigned int flags = irq_save();
+
+    // A single timer IRQ in the middle of a PIO transfer would let another
+    // task issue commands on the same drive, so keep interrupts off.
+    outb(io + 6, (unsigned char)(0xE0 | ((drive & 1) << 4) |
+                                 ((lba >> 24) & 0x0F)));
+    ata_delay_400ns(ctrl);
+
+    // Wait for the previous command to finish instead of failing instantly.
+    if (!ata_wait_idle(ctrl))
+    {
+        irq_restore(flags);
+        return false;
+    }
+
+    outb(io + 2, count);
+    outb(io + 3, (unsigned char)(lba & 0xFF));
+    outb(io + 4, (unsigned char)((lba >> 8) & 0xFF));
+    outb(io + 5, (unsigned char)((lba >> 16) & 0xFF));
+    outb(io + 7, write ? 0x30 : 0x20);
+
+    unsigned short* ptr = (unsigned short*)buffer;
+    for (unsigned char sector = 0; sector < count; sector++)
+    {
+        if (!ata_wait(ctrl, 0x08))
+        {
+            irq_restore(flags);
+            return false;
+        }
+
+        if (write)
+        {
+            outsw(io, ptr, 256);
+        }
+        else
+        {
+            insw(io, ptr, 256);
+        }
+
+        ptr += 256;
+        ata_delay_400ns(ctrl);
+    }
+
+    // Do not let the caller start the next command while the drive is busy.
+    bool ok = ata_wait(ctrl, 0);
+
+    irq_restore(flags);
+    return ok;
+}
+
+} // namespace
+
+bool ata_init()
+{
+    if (ata_ready)
+    {
+        return true;
+    }
+
+    for (int i = 0; i < ATA_MAX_DRIVES; i++)
+    {
+        ata_identify(i);
+    }
+
+    ata_ready = true;
+    return ata_drives[0].present || ata_drives[1].present ||
+           ata_drives[2].present || ata_drives[3].present;
+}
+
+const AtaDriveInfo* ata_get_drive(int index)
+{
+    if (index < 0 || index >= ATA_MAX_DRIVES)
+    {
+        return 0;
+    }
+    return &ata_drives[index];
+}
+
+bool ata_read_sectors(
+    int drive,
+    unsigned int lba,
+    unsigned char count,
+    void* buffer
+)
+{
+    return ata_transfer(drive, lba, count, buffer, false);
+}
+
+bool ata_write_sectors(
+    int drive,
+    unsigned int lba,
+    unsigned char count,
+    const void* buffer
+)
+{
+    return ata_transfer(drive, lba, count, (void*)buffer, true);
+}

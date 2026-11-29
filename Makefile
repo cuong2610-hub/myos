@@ -43,6 +43,11 @@ INITRD_DIR = initrd
 INITRD_STAGE = build/initrd
 INITRD_MAX_BYTES = 983040
 
+DISK_IMG = disk.img
+DISK_MB ?= 16
+DISK_DRIVE = -drive format=raw,file=$(DISK_IMG),if=ide,index=1
+MKDISK = build/tools/mkfat16.exe
+
 USER_BASE = 0x02000000
 USER_PROGRAMS = hello thread fault ipcserver ipcclient
 USERLAND_CXXFLAGS = $(CXXFLAGS) -Iuserland
@@ -55,7 +60,7 @@ OBJS = $(patsubst src/%.cpp,build/%.o,$(SRCS))
 DEPS = $(OBJS:.o=.d)
 INITRD_DEPS = $(shell find $(INITRD_DIR) 2>/dev/null)
 
-all: os-image.bin
+all: os-image.bin $(DISK_IMG)
 
 build/%.o: src/%.cpp
 	@mkdir -p $(@D)
@@ -94,6 +99,13 @@ build/userland/%.bin: build/userland/%.pe
 $(ELFWRAP): tools/elfwrap.cpp
 	@mkdir -p $(@D)
 	$(CXX) -O2 -std=c++17 $< -o $@
+
+$(MKDISK): tools/mkfat16.cpp
+	@mkdir -p $(@D)
+	$(CXX) -O2 -std=c++17 $< -o $@
+
+$(DISK_IMG): $(MKDISK)
+	$(MKDISK) $@ $(DISK_MB)
 
 build/userland/%.elf: build/userland/%.bin $(ELFWRAP)
 	@entry=$$(nm build/userland/$*.pe | awk '$$3 == "_start" { print $$1 }'); \
@@ -162,18 +174,18 @@ os-image.bin: boot.bin stage2.bin kernel.bin initrd.tar
 	@echo "Initrd archive: $$(wc -c < initrd.tar) bytes ($$(( $$(wc -c < initrd.tar) / 512 )) sectors)"
 	@echo "OS image:      $$(wc -c < os-image.bin) bytes"
 
-run: os-image.bin
-	$(QEMU) -drive format=raw,file=os-image.bin $(QEMU_FLAGS)
+run: os-image.bin $(DISK_IMG)
+	$(QEMU) -drive format=raw,file=os-image.bin $(DISK_DRIVE) $(QEMU_FLAGS)
 
-run-serial: os-image.bin
-	$(QEMU) -drive format=raw,file=os-image.bin $(QEMU_FLAGS) -serial stdio
+run-serial: os-image.bin $(DISK_IMG)
+	$(QEMU) -drive format=raw,file=os-image.bin $(DISK_DRIVE) $(QEMU_FLAGS) -serial stdio
 
 # Headless boot smoke test: QEMU writes the mirrored COM1 console to serial.log.
 test: test-boot test-shell
 
-test-boot: os-image.bin
+test-boot: os-image.bin $(DISK_IMG)
 	@$(RM) -f serial.log
-	@timeout -s KILL 8 $(QEMU) -drive format=raw,file=os-image.bin \
+	@timeout -s KILL 8 $(QEMU) -drive format=raw,file=os-image.bin $(DISK_DRIVE) \
 		$(QEMU_FLAGS) -display none -monitor none \
 		-serial file:serial.log >/dev/null 2>&1 || true
 	@grep -q "Kernel started successfully" serial.log \
@@ -181,15 +193,15 @@ test-boot: os-image.bin
 		|| (echo "TEST FAIL: boot marker missing"; cat serial.log; exit 1)
 
 # Headless shell test: type a command into COM1 and check the reply.
-test-shell: os-image.bin
+test-shell: os-image.bin $(DISK_IMG)
 	@QEMU="$(QEMU)" bash tools/serial-test.sh
 
-debug: os-image.bin
-	$(QEMU) -drive format=raw,file=os-image.bin $(QEMU_FLAGS) -d int,cpu_reset -D qemu.log
+debug: os-image.bin $(DISK_IMG)
+	$(QEMU) -drive format=raw,file=os-image.bin $(DISK_DRIVE) $(QEMU_FLAGS) -d int,cpu_reset -D qemu.log
 
 clean:
 	$(RM) -rf build
-	$(RM) -f *.bin *.o *.pe *.elf *.log *.d *.tar
+	$(RM) -f *.bin *.o *.pe *.elf *.log *.d *.tar disk.img
 
 -include $(DEPS)
 
