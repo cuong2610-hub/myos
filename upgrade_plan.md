@@ -37,8 +37,13 @@ v3.0 – Storage & 64-bit Architecture
 •	VFS có API ghi: write_file, unlink, mkdir.
 •	Ảnh đĩa MBR+FAT16 16 MiB sinh lúc build (tools/mkfat16.cpp).
 
+Đã triển khai (v2.9.5):
+•	FAT32 đọc/ghi, tự nhận FAT16/FAT32 theo BPB và số cluster.
+•	Root directory FAT32 dạng chuỗi cluster, FAT entry 32-bit, free-space quét theo bước 4 byte.
+•	Ảnh đĩa mặc định 64 MiB MBR+FAT32 (tools/mkfat.cpp); giữ mode FAT16 cho ảnh cũ.
+
 Còn lại của v3.0:
-•	FAT32, AHCI, GPT.
+•	GPT, AHCI.
 •	x86_64 long mode, UEFI boot, mở rộng địa chỉ bộ nhớ.
 Tại sao phải chuyển 64-bit?
 MyOS hiện tại là hệ điều hành 32-bit. Nếu muốn hướng tới máy tính hiện đại, hỗ trợ bộ nhớ lớn và phần cứng mới, x86_64 nên được triển khai sớm, trước khi hệ sinh thái ứng dụng phát triển quá nhiều.

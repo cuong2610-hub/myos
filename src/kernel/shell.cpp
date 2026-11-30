@@ -867,7 +867,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS v2.9.4\n",
+            "\nMyOS v2.9.5\n",
             COLOR_CYAN
         );
 
@@ -936,7 +936,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS kernel v2.9.4\n",
+            "\nMyOS kernel v2.9.5\n",
             COLOR_CYAN
         );
 

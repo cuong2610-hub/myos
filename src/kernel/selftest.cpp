@@ -1548,7 +1548,7 @@ static bool test_process_info()
     return ok && exited && free_memory_pages == free_before;
 }
 
-static bool test_fat16()
+static bool test_fat()
 {
     if (!fat_is_mounted())
     {
@@ -1557,7 +1557,7 @@ static bool test_fat16()
 
     const char* path = "/disk/SELFTEST.TXT";
     const char* dir = "/disk/TESTDIR";
-    const char content[] = "FAT16_SELFTEST_OK";
+    const char content[] = "FAT_SELFTEST_OK";
     const unsigned int length = sizeof(content) - 1;
 
     // A leftover from an interrupted run must not fail this one.
@@ -1672,7 +1672,7 @@ bool run_selftest_suite(
         return false;
     }
 
-    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.4 self-tests...\n", COLOR_CYAN);
+    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.5 self-tests...\n", COLOR_CYAN);
 
     bool all_ok = true;
 
@@ -1747,14 +1747,14 @@ bool run_selftest_suite(
 
         if (fat_is_mounted())
         {
-            bool fat_ok = test_fat16();
-            st_report(vga, cursor_x, cursor_y, "FAT16", fat_ok);
+            bool fat_ok = test_fat();
+            st_report(vga, cursor_x, cursor_y, "FAT", fat_ok);
             all_ok = all_ok && fat_ok;
         }
         else
         {
             print(vga, cursor_x, cursor_y,
-                  "[TEST] FAT16: SKIP (no disk)\n", COLOR_YELLOW);
+                  "[TEST] FAT: SKIP (no disk)\n", COLOR_YELLOW);
         }
     }
 
