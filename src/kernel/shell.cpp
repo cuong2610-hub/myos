@@ -14,7 +14,7 @@
 #include "sched/task.h"
 #include "fs/vfs.h"
 #include "fs/initrd.h"
-#include "fs/fat16.h"
+#include "fs/fat.h"
 #include "drivers/ata.h"
 #include "lib/string.h"
 #include "user/demo.h"
@@ -407,13 +407,13 @@ static void shell_cmd_disk(
         print(vga, cursor_x, cursor_y, " MiB)\n", COLOR_WHITE);
     }
 
-    Fat16DiskInfo info;
-    if (!fat16_get_disk_info(&info))
+    FatDiskInfo info;
+    if (!fat_get_disk_info(&info))
     {
         print(vga, cursor_x, cursor_y, "FAT16: ", COLOR_WHITE);
         print(
             vga, cursor_x, cursor_y,
-            fat16_status_string(fat16_get_status()), COLOR_RED
+            fat_status_string(fat_get_status()), COLOR_RED
         );
         print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
         return;

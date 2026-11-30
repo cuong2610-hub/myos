@@ -16,7 +16,7 @@
 #include "fs/ustar.h"
 #include "fs/vfs.h"
 #include "fs/initrd.h"
-#include "fs/fat16.h"
+#include "fs/fat.h"
 #include "fs/elf.h"
 #include "ipc/futex.h"
 #include "ipc/mqueue.h"
@@ -1550,7 +1550,7 @@ static bool test_process_info()
 
 static bool test_fat16()
 {
-    if (!fat16_is_mounted())
+    if (!fat_is_mounted())
     {
         return false;
     }
@@ -1726,7 +1726,7 @@ bool run_selftest_suite(
         st_report(vga, cursor_x, cursor_y, "INITRD", initrd_ok);
         all_ok = all_ok && ustar_ok && vfs_ok && initrd_ok;
 
-        if (fat16_is_mounted())
+        if (fat_is_mounted())
         {
             bool fat_ok = test_fat16();
             st_report(vga, cursor_x, cursor_y, "FAT16", fat_ok);

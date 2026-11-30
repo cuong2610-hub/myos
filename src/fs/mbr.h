@@ -15,4 +15,4 @@ struct MbrPartition
 int mbr_parse(const unsigned char* sector, MbrPartition* out);
 
 // Partition types this OS treats as FAT16.
-bool mbr_is_fat16_type(unsigned char type);
+bool mbr_is_fat_type(unsigned char type);
