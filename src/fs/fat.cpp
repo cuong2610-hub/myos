@@ -7,8 +7,8 @@ namespace
 {
 
 const unsigned int FAT_SECTOR_SIZE = 512;
-const unsigned int FAT_EOC = 0xFFFF;
-const unsigned int FAT_BAD = 0xFFF7;
+const unsigned int FAT16_EOC = 0xFFFF;
+const unsigned int FAT32_EOC = 0x0FFFFFFF;
 const unsigned int FAT_MAX_COMPONENTS = 8;
 const unsigned int FAT_NAME_MAX = 13;
 
@@ -26,6 +26,8 @@ struct FatVolume
     unsigned int root_dir_sectors;
     unsigned int first_data_sector;
     unsigned int cluster_count;
+    unsigned int root_cluster;
+    bool is_fat32;
     unsigned char sectors_per_cluster;
 };
 
@@ -72,9 +74,27 @@ void fat_wr32(unsigned char* p, unsigned int value)
     p[3] = (unsigned char)((value >> 24) & 0xFF);
 }
 
+// The first cluster lives in the low word at offset 26; FAT32 uses the
+// reserved high word at offset 20 for bits 16..27. FAT16 leaves it zero.
+unsigned int fat_entry_cluster(const unsigned char* raw)
+{
+    return fat_rd16(raw + 26) | ((fat_rd16(raw + 20) & 0x0FFF) << 16);
+}
+
+void fat_set_entry_cluster(unsigned char* raw, unsigned int cluster)
+{
+    fat_wr16(raw + 26, cluster & 0xFFFF);
+    fat_wr16(raw + 20, (cluster >> 16) & 0x0FFF);
+}
+
 unsigned int fat_cluster_bytes()
 {
     return (unsigned int)fat_vol.sectors_per_cluster * FAT_SECTOR_SIZE;
+}
+
+unsigned int fat_eoc_value()
+{
+    return fat_vol.is_fat32 ? FAT32_EOC : FAT16_EOC;
 }
 
 bool fat_read_lba(unsigned int lba, void* buffer)
@@ -95,26 +115,30 @@ unsigned int fat_cluster_to_lba(unsigned int cluster)
 
 bool fat_cluster_valid(unsigned int cluster)
 {
-    return cluster >= 2 && cluster < FAT_EOC - 7 &&
-           (cluster - 2) < fat_vol.cluster_count;
+    return cluster >= 2 && cluster < fat_vol.cluster_count + 2;
 }
 
 unsigned int fat_fat_get(unsigned int cluster)
 {
     if (!fat_cluster_valid(cluster))
     {
-        return FAT_EOC;
+        return fat_eoc_value();
     }
 
-    unsigned int offset = cluster * 2;
+    unsigned int entry_size = fat_vol.is_fat32 ? 4 : 2;
+    unsigned int offset = cluster * entry_size;
     unsigned int lba = fat_vol.reserved_sectors + offset / FAT_SECTOR_SIZE;
 
     if (!fat_read_lba(lba, fat_sector))
     {
-        return FAT_EOC;
+        return fat_eoc_value();
     }
 
-    unsigned int index = (offset % FAT_SECTOR_SIZE) / 2;
+    unsigned int index = (offset % FAT_SECTOR_SIZE) / entry_size;
+    if (fat_vol.is_fat32)
+    {
+        return fat_rd32(fat_sector + index * 4) & 0x0FFFFFFF;
+    }
     return fat_rd16(fat_sector + index * 2);
 }
 
@@ -125,9 +149,10 @@ bool fat_fat_set(unsigned int cluster, unsigned int value)
         return false;
     }
 
-    unsigned int offset = cluster * 2;
+    unsigned int entry_size = fat_vol.is_fat32 ? 4 : 2;
+    unsigned int offset = cluster * entry_size;
     unsigned int sector_offset = offset / FAT_SECTOR_SIZE;
-    unsigned int index = (offset % FAT_SECTOR_SIZE) / 2;
+    unsigned int index = (offset % FAT_SECTOR_SIZE) / entry_size;
 
     for (unsigned int fat = 0; fat < fat_vol.fat_count; fat++)
     {
@@ -139,7 +164,16 @@ bool fat_fat_set(unsigned int cluster, unsigned int value)
             return false;
         }
 
-        fat_wr16(fat_sector + index * 2, value);
+        if (fat_vol.is_fat32)
+        {
+            unsigned char* slot = fat_sector + index * 4;
+            unsigned int old = fat_rd32(slot);
+            fat_wr32(slot, (old & 0xF0000000) | (value & 0x0FFFFFFF));
+        }
+        else
+        {
+            fat_wr16(fat_sector + index * 2, value);
+        }
 
         if (!fat_write_lba(lba, fat_sector))
         {
@@ -158,7 +192,7 @@ unsigned int fat_alloc_cluster()
     {
         if (fat_fat_get(cluster) == 0)
         {
-            if (!fat_fat_set(cluster, FAT_EOC))
+            if (!fat_fat_set(cluster, fat_eoc_value()))
             {
                 return 0;
             }
@@ -230,13 +264,15 @@ unsigned int fat_chain_seek(unsigned int first_cluster, unsigned int steps)
 
 unsigned int fat_dir_sector_count(unsigned int first_cluster, bool is_root)
 {
-    if (is_root)
+    if (is_root && !fat_vol.is_fat32)
     {
         return fat_vol.root_dir_sectors;
     }
 
     unsigned int count = 0;
-    unsigned int cluster = first_cluster;
+    unsigned int cluster = (is_root && fat_vol.is_fat32)
+        ? fat_vol.root_cluster
+        : first_cluster;
     unsigned int guard = 0;
 
     while (fat_cluster_valid(cluster) && guard++ < fat_vol.cluster_count)
@@ -255,7 +291,7 @@ bool fat_dir_sector_lba(
     unsigned int* out_lba
 )
 {
-    if (is_root)
+    if (is_root && !fat_vol.is_fat32)
     {
         if (index >= fat_vol.root_dir_sectors)
         {
@@ -266,8 +302,11 @@ bool fat_dir_sector_lba(
         return true;
     }
 
+    unsigned int start_cluster = (is_root && fat_vol.is_fat32)
+        ? fat_vol.root_cluster
+        : first_cluster;
     unsigned int cluster = fat_chain_seek(
-        first_cluster,
+        start_cluster,
         index / fat_vol.sectors_per_cluster
     );
     if (cluster == 0)
@@ -529,7 +568,7 @@ bool fat_resolve_dir(
             return false;
         }
 
-        cluster = fat_rd16(entry.raw + 26);
+        cluster = fat_entry_cluster(entry.raw);
         is_root = false;
 
         if (!fat_cluster_valid(cluster))
@@ -580,7 +619,7 @@ bool fat_lookup(const char* rel_path, FatEntry* out)
             return false;
         }
 
-        cluster = fat_rd16(entry.raw + 26);
+        cluster = fat_entry_cluster(entry.raw);
         is_root = false;
 
         if (!fat_cluster_valid(cluster))
@@ -677,7 +716,6 @@ bool fat_write_data(
     unsigned int size
 )
 {
-    unsigned int cluster_bytes = fat_cluster_bytes();
     unsigned int cluster = first_cluster;
     unsigned int written = 0;
 
@@ -781,7 +819,7 @@ bool fat_write_file_impl(
         {
             raw[i] = existing.raw[i];
         }
-        old_first = fat_rd16(existing.raw + 26);
+        old_first = fat_entry_cluster(existing.raw);
     }
     else
     {
@@ -796,7 +834,7 @@ bool fat_write_file_impl(
         raw[11] = 0x20;
     }
 
-    fat_wr16(raw + 26, first_cluster);
+    fat_set_entry_cluster(raw, first_cluster);
     fat_wr32(raw + 28, size);
 
     if (exists)
@@ -856,7 +894,7 @@ bool fat_unlink_impl(void* fs_ctx, const char* rel_path)
         return false;
     }
 
-    unsigned int first_cluster = fat_rd16(entry.raw + 26);
+    unsigned int first_cluster = fat_entry_cluster(entry.raw);
 
     if ((entry.raw[11] & 0x10) != 0)
     {
@@ -961,7 +999,7 @@ bool fat_mkdir_impl(void* fs_ctx, const char* rel_path)
     }
     fat_dir[0] = '.';
     fat_dir[11] = 0x10;
-    fat_wr16(fat_dir + 26, cluster);
+    fat_set_entry_cluster(fat_dir, cluster);
 
     for (int i = 0; i < 11; i++)
     {
@@ -970,7 +1008,11 @@ bool fat_mkdir_impl(void* fs_ctx, const char* rel_path)
     fat_dir[32] = '.';
     fat_dir[33] = '.';
     fat_dir[32 + 11] = 0x10;
-    fat_wr16(fat_dir + 32 + 26, parent_is_root ? 0 : parent_cluster);
+    fat_set_entry_cluster(
+        fat_dir + 32,
+        parent_is_root ? (fat_vol.is_fat32 ? fat_vol.root_cluster : 0)
+                       : parent_cluster
+    );
 
     bool ok = true;
     for (unsigned int sector = 0;
@@ -999,7 +1041,7 @@ bool fat_mkdir_impl(void* fs_ctx, const char* rel_path)
             raw[i] = name[i];
         }
         raw[11] = 0x10;
-        fat_wr16(raw + 26, cluster);
+        fat_set_entry_cluster(raw, cluster);
 
         unsigned int sector_index = 0;
         unsigned int slot = 0;
@@ -1054,7 +1096,7 @@ bool fat_vfs_open(void* fs_ctx, const char* rel_path, VfsFile* file)
     file->size = fat_rd32(entry.raw + 28);
     file->offset = 0;
     file->fs_ptr = 0;
-    file->fs_private[0] = fat_rd16(entry.raw + 26);
+    file->fs_private[0] = fat_entry_cluster(entry.raw);
     return true;
 }
 
@@ -1251,15 +1293,14 @@ unsigned int fat_vfs_entry_count(void* fs_ctx)
     (void)fs_ctx;
 
     unsigned int total = 0;
+    unsigned int sectors = fat_dir_sector_count(0, true);
     for (unsigned int sector_index = 0;
-         sector_index < fat_vol.root_dir_sectors;
+         sector_index < sectors;
          sector_index++)
     {
-        if (!fat_read_lba(
-                fat_vol.first_data_sector -
-                fat_vol.root_dir_sectors + sector_index,
-                fat_dir
-            ))
+        unsigned int lba = 0;
+        if (!fat_dir_sector_lba(0, true, sector_index, &lba) ||
+            !fat_read_lba(lba, fat_dir))
         {
             break;
         }
@@ -1292,8 +1333,10 @@ unsigned int fat_free_bytes()
 {
     unsigned int free_clusters = 0;
     unsigned int clusters_left = fat_vol.cluster_count;
+    unsigned int entry_bytes = fat_vol.is_fat32 ? 4 : 2;
+    unsigned int entries_per_sector = FAT_SECTOR_SIZE / entry_bytes;
 
-    // One sector read per 256 entries instead of one per entry.
+    // One sector read per FAT sector instead of one per entry.
     for (unsigned int sector = 0;
          sector < fat_vol.fat_sectors && clusters_left > 0;
          sector++)
@@ -1304,16 +1347,20 @@ unsigned int fat_free_bytes()
         }
 
         for (unsigned int index = 0;
-             index < FAT_SECTOR_SIZE / 2 && clusters_left > 0;
+             index < entries_per_sector && clusters_left > 0;
              index++)
         {
-            unsigned int cluster = sector * (FAT_SECTOR_SIZE / 2) + index;
+            unsigned int cluster = sector * entries_per_sector + index;
             if (cluster < 2)
             {
                 continue;
             }
             clusters_left--;
-            if (fat_rd16(fat_sector + index * 2) == 0)
+
+            unsigned int value = fat_vol.is_fat32
+                ? (fat_rd32(fat_sector + index * 4) & 0x0FFFFFFF)
+                : fat_rd16(fat_sector + index * 2);
+            if (value == 0)
             {
                 free_clusters++;
             }
@@ -1359,15 +1406,22 @@ bool fat_mount_partition(
     unsigned int fat_count = fat_sector[16];
     unsigned int root_entries = fat_rd16(fat_sector + 17);
     unsigned int total16 = fat_rd16(fat_sector + 19);
-    unsigned int fat_size = fat_rd16(fat_sector + 22);
+    unsigned int fat_size16 = fat_rd16(fat_sector + 22);
     unsigned int total32 = fat_rd32(fat_sector + 32);
+    unsigned int fat_size32 = fat_rd32(fat_sector + 36);
+    unsigned int root_cluster = fat_rd32(fat_sector + 44);
+
+    // FAT32 leaves the 16-bit root-entry and FAT-size fields zero.
+    bool is_fat32 = root_entries == 0 && fat_size16 == 0 && fat_size32 != 0;
+    unsigned int fat_size = is_fat32 ? fat_size32 : fat_size16;
 
     if (bytes_per_sector != FAT_SECTOR_SIZE ||
         sectors_per_cluster == 0 ||
         (sectors_per_cluster & (sectors_per_cluster - 1)) != 0 ||
         sectors_per_cluster > 64 ||
         reserved == 0 || fat_count == 0 || fat_count > 2 ||
-        root_entries == 0 || fat_size == 0)
+        fat_size == 0 ||
+        (is_fat32 ? root_cluster < 2 : root_entries == 0))
     {
         return false;
     }
@@ -1378,8 +1432,9 @@ bool fat_mount_partition(
         return false;
     }
 
-    unsigned int root_dir_sectors =
-        (root_entries * 32 + FAT_SECTOR_SIZE - 1) / FAT_SECTOR_SIZE;
+    unsigned int root_dir_sectors = is_fat32
+        ? 0
+        : (root_entries * 32 + FAT_SECTOR_SIZE - 1) / FAT_SECTOR_SIZE;
     unsigned int first_data = reserved + fat_count * fat_size + root_dir_sectors;
 
     if (first_data >= total)
@@ -1389,8 +1444,13 @@ bool fat_mount_partition(
 
     unsigned int clusters = (total - first_data) / sectors_per_cluster;
 
-    // FAT16 cluster-count range; outside it the volume is FAT12 or FAT32.
-    if (clusters < 4085 || clusters >= 65525)
+    // FAT16 covers 4085..65524 clusters; FAT32 starts at 65525. FAT12 is
+    // rejected here because MyOS does not implement it.
+    if (clusters < 4085)
+    {
+        return false;
+    }
+    if (!is_fat32 && clusters >= 65525)
     {
         return false;
     }
@@ -1407,6 +1467,8 @@ bool fat_mount_partition(
     fat_vol.root_dir_sectors = root_dir_sectors;
     fat_vol.first_data_sector = first_data;
     fat_vol.cluster_count = clusters;
+    fat_vol.root_cluster = is_fat32 ? root_cluster : 0;
+    fat_vol.is_fat32 = is_fat32;
     fat_vol.sectors_per_cluster = (unsigned char)sectors_per_cluster;
     return true;
 }
@@ -1513,6 +1575,7 @@ bool fat_get_disk_info(FatDiskInfo* out_info)
     out_info->total_sectors = fat_vol.total_sectors;
     out_info->cluster_bytes = fat_cluster_bytes();
     out_info->free_bytes = fat_free_bytes();
+    out_info->is_fat32 = fat_vol.is_fat32;
     return true;
 }
 

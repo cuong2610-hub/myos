@@ -410,7 +410,7 @@ static void shell_cmd_disk(
     FatDiskInfo info;
     if (!fat_get_disk_info(&info))
     {
-        print(vga, cursor_x, cursor_y, "FAT16: ", COLOR_WHITE);
+        print(vga, cursor_x, cursor_y, "FAT: ", COLOR_WHITE);
         print(
             vga, cursor_x, cursor_y,
             fat_status_string(fat_get_status()), COLOR_RED
@@ -419,7 +419,11 @@ static void shell_cmd_disk(
         return;
     }
 
-    print(vga, cursor_x, cursor_y, "FAT16 mounted at /disk\n", COLOR_GREEN);
+    print(vga, cursor_x, cursor_y,
+          info.is_fat32 ? "FAT32 mounted at /disk\n" : "FAT16 mounted at /disk\n",
+          COLOR_GREEN);
+    print(vga, cursor_x, cursor_y, "  type       : ", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, info.is_fat32 ? "FAT32\n" : "FAT16\n", COLOR_YELLOW);
     print(vga, cursor_x, cursor_y, "  drive      : hd", COLOR_WHITE);
     print_number(vga, cursor_x, cursor_y, (unsigned int)info.drive, COLOR_YELLOW);
     print(vga, cursor_x, cursor_y, " partition @ LBA ", COLOR_WHITE);
@@ -804,7 +808,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "  disk   Show ATA drives & FAT16 volume\n",
+            "  disk   Show ATA drives & FAT volume\n",
             COLOR_WHITE
         );
 

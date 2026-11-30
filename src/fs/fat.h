@@ -21,10 +21,11 @@ struct FatDiskInfo
     unsigned int total_sectors;
     unsigned int cluster_bytes;
     unsigned int free_bytes;
+    bool is_fat32;
 };
 
-// Probes ATA drives, finds the first FAT16 primary partition, and mounts it
-// read/write at /disk.
+// Probes ATA drives, finds the first FAT16/FAT32 primary partition, and mounts
+// it read/write at /disk.
 bool fat_init();
 
 bool fat_is_mounted();

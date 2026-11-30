@@ -40,6 +40,8 @@ int mbr_parse(const unsigned char* sector, MbrPartition* out)
 
 bool mbr_is_fat_type(unsigned char type)
 {
-    // 0x01/0x04 are FAT12/FAT16 variants; 0x06 and 0x0E are FAT16.
-    return type == 0x01 || type == 0x04 || type == 0x06 || type == 0x0E;
+    // 0x01/0x04 are FAT12/FAT16 variants; 0x06 and 0x0E are FAT16;
+    // 0x0B and 0x0C are FAT32.
+    return type == 0x01 || type == 0x04 || type == 0x06 || type == 0x0E ||
+           type == 0x0B || type == 0x0C;
 }

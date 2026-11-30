@@ -1564,7 +1564,19 @@ static bool test_fat16()
     vfs_unlink(dir);
     vfs_unlink(path);
 
+    FatDiskInfo before;
+    if (!fat_get_disk_info(&before))
+    {
+        return false;
+    }
+
     bool ok = vfs_write_file(path, content, length);
+
+    FatDiskInfo after;
+    if (!fat_get_disk_info(&after) || after.free_bytes >= before.free_bytes)
+    {
+        ok = false;
+    }
 
     VfsStat stat;
     if (!ok || !vfs_stat(path, &stat) ||
@@ -1622,6 +1634,13 @@ static bool test_fat16()
         ok = false;
     }
     if (vfs_stat(path, &stat))
+    {
+        ok = false;
+    }
+
+    FatDiskInfo final_info;
+    if (!fat_get_disk_info(&final_info) ||
+        final_info.free_bytes < before.free_bytes)
     {
         ok = false;
     }

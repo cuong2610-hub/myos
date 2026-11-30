@@ -44,9 +44,10 @@ INITRD_STAGE = build/initrd
 INITRD_MAX_BYTES = 983040
 
 DISK_IMG = disk.img
-DISK_MB ?= 16
+DISK_MB ?= 64
+DISK_FS ?= fat32
 DISK_DRIVE = -drive format=raw,file=$(DISK_IMG),if=ide,index=1
-MKDISK = build/tools/mkfat16.exe
+MKDISK = build/tools/mkfat.exe
 
 USER_BASE = 0x02000000
 USER_PROGRAMS = hello thread fault ipcserver ipcclient
@@ -100,12 +101,12 @@ $(ELFWRAP): tools/elfwrap.cpp
 	@mkdir -p $(@D)
 	$(CXX) -O2 -std=c++17 $< -o $@
 
-$(MKDISK): tools/mkfat16.cpp
+$(MKDISK): tools/mkfat.cpp
 	@mkdir -p $(@D)
 	$(CXX) -O2 -std=c++17 $< -o $@
 
 $(DISK_IMG): $(MKDISK)
-	$(MKDISK) $@ $(DISK_MB)
+	$(MKDISK) $@ $(DISK_MB) $(DISK_FS)
 
 build/userland/%.elf: build/userland/%.bin $(ELFWRAP)
 	@entry=$$(nm build/userland/$*.pe | awk '$$3 == "_start" { print $$1 }'); \

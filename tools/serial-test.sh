@@ -33,13 +33,18 @@ cleanup()
 trap cleanup EXIT
 
 # Poll until QEMU opens the TCP serial socket (up to 6 seconds).
+# execfail keeps a refused connection from killing the script, and the
+# redirect must stay on its own: putting 2>/dev/null on the exec line makes
+# MSYS bash exit on a refused connect instead of returning to the loop.
+shopt -s execfail
+sleep 0.5
 CONNECTED=0
 for _ in $(seq 1 30); do
     if ! kill -0 "$QPID" 2>/dev/null; then
         echo "TEST FAIL: QEMU exited before opening COM1 socket on port ${PORT}" >&2
         exit 1
     fi
-    if exec 3<>"/dev/tcp/127.0.0.1/${PORT}" 2>/dev/null; then
+    if exec 3<>"/dev/tcp/127.0.0.1/${PORT}"; then
         CONNECTED=1
         break
     fi
@@ -98,6 +103,7 @@ send_cmd "mkfile /disk/note.txt hello_fat16" 1
 send_cmd "cat /disk/note.txt" 1
 send_cmd "rm /disk/note.txt" 1
 send_cmd "cat /disk/note.txt" 1
+send_cmd "mkfile /disk/toolongname.txt x" 1
 send_cmd "disk" 1
 send_cmd "mkfile /disk/second.txt two" 1
 send_cmd "cat /disk/second.txt" 1
@@ -172,8 +178,9 @@ check_present "readme.txt" "ls readme.txt output"
 check_present "Hello from MyOS initrd filesystem!" "cat hello.txt output"
 check_present "MyOS v2.9.4 - Initrd Filesystem" "cat readme.txt output"
 check_present "cat: '/missing.txt': file not found" "missing file error output"
-check_present "Disk: FAT16 mounted at /disk" "FAT16 boot mount"
-check_present "FAT16 mounted at /disk" "disk command output"
+check_present "Disk: FAT32 mounted at /disk" "FAT32 boot mount"
+check_present "FAT32 mounted at /disk" "disk command output"
+check_present "mkfile: '/disk/toolongname.txt': write failed" "long 8.3 name rejected"
 check_present "Wrote 11 bytes to /disk/note.txt" "mkfile command output"
 check_present "Wrote 3 bytes to /disk/second.txt" "second mkfile after rm"
 check_present "Created directory /disk/TMPDIR" "mkdir command output"

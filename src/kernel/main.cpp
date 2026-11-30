@@ -114,7 +114,7 @@ extern "C" void _start()
     print(vga, cursor_x, cursor_y, "Boot: initrd & VFS...\n", COLOR_WHITE);
     bool initrd_ok = init_initrd_vfs();
 
-    print(vga, cursor_x, cursor_y, "Boot: ATA & FAT16...\n", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, "Boot: ATA & FAT...\n", COLOR_WHITE);
     bool disk_ok = fat_init();
 
     print(vga, cursor_x, cursor_y, "Boot: tasks...\n", COLOR_WHITE);
@@ -146,7 +146,10 @@ extern "C" void _start()
     {
         FatDiskInfo disk;
         fat_get_disk_info(&disk);
-        print(vga, cursor_x, cursor_y, "Disk: FAT16 mounted at /disk (", COLOR_WHITE);
+        print(vga, cursor_x, cursor_y,
+              disk.is_fat32 ? "Disk: FAT32 mounted at /disk ("
+                            : "Disk: FAT16 mounted at /disk (",
+              COLOR_WHITE);
         print_number(vga, cursor_x, cursor_y, disk.total_sectors / 2, COLOR_YELLOW);
         print(vga, cursor_x, cursor_y, " KiB, ", COLOR_WHITE);
         print_number(vga, cursor_x, cursor_y, disk.free_bytes, COLOR_YELLOW);
@@ -154,7 +157,7 @@ extern "C" void _start()
     }
     else
     {
-        print(vga, cursor_x, cursor_y, "Disk: no FAT16 volume (", COLOR_YELLOW);
+        print(vga, cursor_x, cursor_y, "Disk: no FAT volume (", COLOR_YELLOW);
         print(vga, cursor_x, cursor_y, fat_status_string(fat_get_status()), COLOR_YELLOW);
         print(vga, cursor_x, cursor_y, ").\n", COLOR_YELLOW);
     }
