@@ -152,9 +152,9 @@ check_absent()
     fi
 }
 
-check_present "MyOS v2.9.5" "boot banner"
+check_present "MyOS v2.9.6" "boot banner"
 check_present "Available commands:" "help output"
-check_present "MyOS kernel v2.9.5" "ver output"
+check_present "MyOS kernel v2.9.6" "ver output"
 check_present "kfree: OK" "heap command output"
 check_present "Mapped virtual 0x40000000" "map command output"
 check_present "Unmapped 0x40000000" "unmap command output"
@@ -183,7 +183,7 @@ check_present "/ -> ustar" "fsinfo VFS root mount"
 check_present "hello.txt" "ls hello.txt output"
 check_present "readme.txt" "ls readme.txt output"
 check_present "Hello from MyOS initrd filesystem!" "cat hello.txt output"
-check_present "MyOS v2.9.5 - Initrd Filesystem" "cat readme.txt output"
+check_present "MyOS v2.9.6 - Initrd Filesystem" "cat readme.txt output"
 check_present "cat: '/missing.txt': file not found" "missing file error output"
 check_present "Disk: ${DISK_LABEL} mounted at /disk" "${DISK_LABEL} boot mount"
 check_present "${DISK_LABEL} mounted at /disk" "disk command output"

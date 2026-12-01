@@ -1,4 +1,4 @@
-# MyOS (v2.9.5)
+# MyOS (v2.9.6)
 
 A freestanding 32-bit x86 Protected Mode operating system kernel written in C++ and NASM assembly, built for QEMU and MSYS2 UCRT64.
 
@@ -22,7 +22,7 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
   - PS/2 keyboard (arrow-key cursor editing and 16-entry command history) and PS/2 IntelliMouse with wheel support.
   - 100 Hz PIT system timer (`IRQ0`).
 - **Memory Management (`src/mm/`)**
-  - **PMM**: 128 KiB bitmap (`__memory_bitmap_start`, linker-asserted not to overlap the early stack at `0x00088000`) managing 4 KiB physical pages from `0x00200000` upward using BIOS E820 ranges (reserved ranges take precedence).
+  - **PMM**: 128 KiB bitmap (`__memory_bitmap_start`, linker-asserted not to overlap the early stack at `0x00088000`) managing 4 KiB physical pages from `0x00200000` upward using BIOS E820 ranges (reserved ranges take precedence). Up to 32 E820-reserved ranges are recorded at boot, and `free_page()` refuses them so firmware memory cannot be handed out again.
   - **Paging**: 2-level 32-bit paging with `CR0.PG` and `CR0.WP` enabled. Identity-maps `0..16 MiB` as supervisor-only, maps `16..20 MiB` via a dedicated heap page table, and reserves PDE 1023 (`0xFFC00000` / `0xFFFFF000`) for recursive access. `page_map()` refuses silent overwrites, `page_map_replace()` returns displaced frames, and `page_unmap()` reclaims empty dynamic page tables (`PDE >= 5`).
   - **Kernel Heap**: First-fit page-granular allocator (`kmalloc` / `kfree`) managing the 1023-page virtual window `[0x01000000, 0x013FF000)` with automatic coalescing and pointer/metadata validation.
 - **Multitasking, Ring 3 & Syscalls (`src/sched/`, `src/kernel/syscall.cpp`, `src/user/`, `userland/`)**
@@ -45,11 +45,14 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
   - Read-only `USTAR` parser validating `ustar` headers, checksums, octal fields, and rejecting malformed sizes or `..` path traversal.
   - `initrd.tar` packed from `initrd/` at build time and mounted at `/` during boot.
 - **Storage (`src/drivers/ata.cpp`, `src/fs/mbr.cpp`, `src/fs/fat.cpp`)**
-  - ATA PIO driver (LBA28) for primary/secondary master and slave, with `IDENTIFY`, 512-byte sector read/write, and interrupt-safe transfers.
+  - ATA PIO driver (LBA28) for primary/secondary master and slave, with `IDENTIFY`, LBA bounds checks, 512-byte sector read/write, `FLUSH CACHE` on writes, and a per-channel lock that yields instead of masking interrupts during the transfer.
   - MBR primary partition parser (`0x01`/`0x04`/`0x06`/`0x0E` FAT16 and `0x0B`/`0x0C` FAT32 types).
   - Read/write FAT16/FAT32 driver chosen by BPB and cluster count: FAT chain allocation/free, fixed and subdirectory traversal, 8.3 names, file create/truncate/delete, and `mkdir`.
+  - Mount validates the BPB, the FAT capacity for the cluster count, and the partition bounds against the drive before touching data.
+  - `fat_test_fail_write_after()` injects one FAT write failure so the self-test can prove allocation rollback leaves no orphan clusters.
   - The first FAT16/FAT32 primary partition on any ATA drive is mounted at `/disk`.
   - `tools/mkfat.cpp` builds a 64 MiB MBR + FAT32 `disk.img` at build time; QEMU attaches it as the primary slave.
+  - Known limit: transfers stay 28-bit LBA PIO through the legacy IDE ports; AHCI and 48-bit LBA arrive with the v3.0 hardware work.
 
 ---
 
@@ -149,7 +152,7 @@ make debug        # Run QEMU logging interrupts and CPU resets to qemu.log
 make clean        # Remove build/, object/dependency files, binaries, tarballs, disk.img, and logs
 ```
 
-`make` also generates `disk.img` (64 MiB MBR + FAT32) and every QEMU target attaches it as the primary IDE slave. Override with `make DISK_MB=32 DISK_FS=fat32`; FAT32 needs at least ~34 MiB. `make DISK_MB=16 DISK_FS=fat16` still produces the old FAT16 image (8–512 MiB).
+`make` also generates `disk.img` (64 MiB MBR + FAT32) and every QEMU target attaches it as the primary IDE slave. Override with `make DISK_MB=32 DISK_FS=fat32`; FAT32 needs at least ~34 MiB. `make DISK_MB=16 DISK_FS=fat16` still produces the old FAT16 image (8–512 MiB). CI runs the full QEMU suite on both the default FAT32 image and a 16 MiB FAT16 image.
 
 Toolchain variables (`CXX`, `NASM`, `LD`, `OBJCOPY`, `TAR`, `QEMU`, `QEMU_FLAGS`) can be overridden on the `make` command line, for example:
 
@@ -165,7 +168,7 @@ make test QEMU=/path/to/qemu-system-i386
 | :--- | :--- | :--- |
 | **General** | `help` | List available commands |
 | | `clear`, `cls` | Clear the VGA screen |
-| | `about`, `ver` | Display OS and kernel version (`MyOS v2.9.5`) |
+| | `about`, `ver` | Display OS and kernel version (`MyOS v2.9.6`) |
 | | `ticks`, `uptime` | Show PIT tick count (`100 Hz`) and uptime in seconds |
 | | `mouse` | Show PS/2 mouse presence, coordinates, wheel, and buttons |
 | | `echo <text>` | Print text to the console |

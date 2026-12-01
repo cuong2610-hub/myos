@@ -1,6 +1,6 @@
 #pragma once
 
-#define MYOS_VERSION_STRING "v2.9.5"
+#define MYOS_VERSION_STRING "v2.9.6"
 
 #define VGA_WIDTH 80
 #define VGA_HEIGHT 25

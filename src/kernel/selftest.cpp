@@ -1844,7 +1844,7 @@ bool run_selftest_suite(
         return false;
     }
 
-    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.5 self-tests...\n", COLOR_CYAN);
+    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.6 self-tests...\n", COLOR_CYAN);
 
     bool all_ok = true;
 

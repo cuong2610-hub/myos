@@ -42,6 +42,13 @@ v3.0 – Storage & 64-bit Architecture
 •	Root directory FAT32 dạng chuỗi cluster, FAT entry 32-bit, free-space quét theo bước 4 byte.
 •	Ảnh đĩa mặc định 64 MiB MBR+FAT32 (tools/mkfat.cpp); giữ mode FAT16 cho ảnh cũ.
 
+Đã triển khai (v2.9.6 - Storage Hardening):
+•	ATA PIO dùng khóa theo channel và yield thay vì tắt interrupt suốt quá trình truyền.
+•	Kiểm tra BPB, sức chứa bảng FAT theo số cluster và biên partition trước khi mount.
+•	Fault injection cho cấp phát FAT: test rollback không để lại cluster mồ côi.
+•	CI chạy bộ test QEMU trên cả ảnh FAT16 16 MiB và FAT32 mặc định.
+•	PMM ghi nhớ các range E820 reserved và không giải phóng chúng; dọn file thừa.
+
 Còn lại của v3.0:
 •	GPT, AHCI.
 •	x86_64 long mode, UEFI boot, mở rộng địa chỉ bộ nhớ.
