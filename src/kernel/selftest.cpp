@@ -1754,10 +1754,18 @@ static bool test_fat()
     }
 
     const char* fail_path = "/disk/FAILLINK.BIN";
-    unsigned char big[600];
-    for (unsigned int i = 0; i < sizeof(big); i++)
+    unsigned int big_size = disk_info.cluster_bytes * 2;
+    unsigned char* big = (unsigned char*)kmalloc(big_size);
+    if (big == 0)
     {
-        big[i] = (unsigned char)('A' + (i % 26));
+        ok = false;
+    }
+    else
+    {
+        for (unsigned int i = 0; i < big_size; i++)
+        {
+            big[i] = (unsigned char)('A' + (i % 26));
+        }
     }
     vfs_unlink(fail_path);
 
@@ -1769,7 +1777,7 @@ static bool test_fat()
 
     // Fail the very first FAT write: allocation fails outright.
     fat_test_fail_write_after(0);
-    bool wrote = vfs_write_file(fail_path, big, sizeof(big));
+    bool wrote = big != 0 && vfs_write_file(fail_path, big, big_size);
     fat_test_fail_write_after(0xFFFFFFFFU);
     FatDiskInfo fail_after;
     if (!fat_get_disk_info(&fail_after) ||
@@ -1781,7 +1789,7 @@ static bool test_fat()
 
     // Fail the link write: one cluster is allocated, then rolled back.
     fat_test_fail_write_after(1);
-    wrote = vfs_write_file(fail_path, big, sizeof(big));
+    wrote = big != 0 && vfs_write_file(fail_path, big, big_size);
     fat_test_fail_write_after(0xFFFFFFFFU);
     if (!fat_get_disk_info(&fail_after) ||
         wrote || fail_after.free_bytes != fail_before.free_bytes ||
@@ -1789,6 +1797,8 @@ static bool test_fat()
     {
         ok = false;
     }
+
+    kfree(big);
 
     return ok;
 }

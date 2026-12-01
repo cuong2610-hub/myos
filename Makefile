@@ -195,7 +195,7 @@ test-boot: os-image.bin $(DISK_IMG)
 
 # Headless shell test: type a command into COM1 and check the reply.
 test-shell: os-image.bin $(DISK_IMG)
-	@QEMU="$(QEMU)" bash tools/serial-test.sh
+	@QEMU="$(QEMU)" DISK_FS="$(DISK_FS)" bash tools/serial-test.sh
 
 debug: os-image.bin $(DISK_IMG)
 	$(QEMU) -drive format=raw,file=os-image.bin $(DISK_DRIVE) $(QEMU_FLAGS) -d int,cpu_reset -D qemu.log

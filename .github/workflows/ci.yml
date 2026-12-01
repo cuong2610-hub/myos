@@ -38,6 +38,11 @@ jobs:
         run: |
           make test
 
+      - name: Run FAT16 QEMU tests
+        run: |
+          rm -f disk.img
+          make DISK_MB=16 DISK_FS=fat16 test
+
       - name: Upload serial logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
