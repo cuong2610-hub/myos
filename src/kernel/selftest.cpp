@@ -1574,6 +1574,8 @@ static bool test_fat()
     if (!fat_get_disk_info(&disk_info) ||
         (drive_info = ata_get_drive(disk_info.drive)) == 0 ||
         !drive_info->present ||
+        !ata_read_sectors(disk_info.drive, 0, 1, probe) ||
+        !ata_last_transfer_irqs_enabled() ||
         ata_read_sectors(disk_info.drive, 0x10000000U, 1, probe) ||
         ata_read_sectors(disk_info.drive, drive_info->size_sectors, 1, probe))
     {

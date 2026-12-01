@@ -1,5 +1,6 @@
 #include "drivers/ata.h"
 #include "arch/cpu.h"
+#include "sched/task.h"
 
 namespace
 {
@@ -17,6 +18,35 @@ const AtaBus ata_buses[2] = {
 
 AtaDriveInfo ata_drives[ATA_MAX_DRIVES];
 bool ata_ready = false;
+
+// One lock per channel: drives 0/1 share bus 0, drives 2/3 share bus 1.
+volatile bool ata_channel_locked[2] = { false, false };
+bool last_transfer_irqs_enabled = false;
+
+void ata_lock(int bus)
+{
+    for (;;)
+    {
+        unsigned int flags = irq_save();
+        if (!ata_channel_locked[bus])
+        {
+            ata_channel_locked[bus] = true;
+            irq_restore(flags);
+            return;
+        }
+        irq_restore(flags);
+        // Another task is mid-command on this channel. Yield instead of
+        // spinning with interrupts off, so the timer keeps running.
+        task_yield();
+    }
+}
+
+void ata_unlock(int bus)
+{
+    unsigned int flags = irq_save();
+    ata_channel_locked[bus] = false;
+    irq_restore(flags);
+}
 
 void ata_delay_400ns(unsigned short ctrl)
 {
@@ -183,10 +213,10 @@ bool ata_transfer(
     unsigned short io = ata_buses[drive / 2].io;
     unsigned short ctrl = ata_buses[drive / 2].ctrl;
 
-    unsigned int flags = irq_save();
+    int bus = drive / 2;
+    ata_lock(bus);
+    last_transfer_irqs_enabled = (read_eflags() & 0x200) != 0;
 
-    // A single timer IRQ in the middle of a PIO transfer would let another
-    // task issue commands on the same drive, so keep interrupts off.
     outb(io + 6, (unsigned char)(0xE0 | ((drive & 1) << 4) |
                                  ((lba >> 24) & 0x0F)));
     ata_delay_400ns(ctrl);
@@ -194,7 +224,7 @@ bool ata_transfer(
     // Wait for the previous command to finish instead of failing instantly.
     if (!ata_wait_idle(ctrl))
     {
-        irq_restore(flags);
+        ata_unlock(bus);
         return false;
     }
 
@@ -209,7 +239,7 @@ bool ata_transfer(
     {
         if (!ata_wait(ctrl, 0x08))
         {
-            irq_restore(flags);
+            ata_unlock(bus);
             return false;
         }
 
@@ -239,11 +269,16 @@ bool ata_transfer(
         ok = ata_wait(ctrl, 0);
     }
 
-    irq_restore(flags);
+    ata_unlock(bus);
     return ok;
 }
 
 } // namespace
+
+bool ata_last_transfer_irqs_enabled()
+{
+    return last_transfer_irqs_enabled;
+}
 
 bool ata_init()
 {

@@ -18,3 +18,6 @@ const AtaDriveInfo* ata_get_drive(int index);
 // LBA28 PIO transfers. `count` is 1..255 sectors of 512 bytes.
 bool ata_read_sectors(int drive, unsigned int lba, unsigned char count, void* buffer);
 bool ata_write_sectors(int drive, unsigned int lba, unsigned char count, const void* buffer);
+
+// Test hook: true when the most recent accepted transfer ran with IF set.
+bool ata_last_transfer_irqs_enabled();
