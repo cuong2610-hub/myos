@@ -142,11 +142,24 @@ unsigned int fat_fat_get(unsigned int cluster)
     return fat_rd16(fat_sector + index * 2);
 }
 
+unsigned int fat_fail_write_after = 0xFFFFFFFFU;
+
 bool fat_fat_set(unsigned int cluster, unsigned int value)
 {
     if (!fat_cluster_valid(cluster))
     {
         return false;
+    }
+
+    if (fat_fail_write_after != 0xFFFFFFFFU)
+    {
+        if (fat_fail_write_after == 0)
+        {
+            // One-shot: rollback must be able to write the freed entries.
+            fat_fail_write_after = 0xFFFFFFFFU;
+            return false;
+        }
+        fat_fail_write_after--;
     }
 
     unsigned int entry_size = fat_vol.is_fat32 ? 4 : 2;
@@ -1560,6 +1573,11 @@ bool fat_validate_bpb(
     }
 
     return true;
+}
+
+void fat_test_fail_write_after(unsigned int writes)
+{
+    fat_fail_write_after = writes;
 }
 
 bool fat_init()

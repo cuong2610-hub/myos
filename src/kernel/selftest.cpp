@@ -1753,6 +1753,43 @@ static bool test_fat()
         ok = false;
     }
 
+    const char* fail_path = "/disk/FAILLINK.BIN";
+    unsigned char big[600];
+    for (unsigned int i = 0; i < sizeof(big); i++)
+    {
+        big[i] = (unsigned char)('A' + (i % 26));
+    }
+    vfs_unlink(fail_path);
+
+    FatDiskInfo fail_before;
+    if (!fat_get_disk_info(&fail_before))
+    {
+        ok = false;
+    }
+
+    // Fail the very first FAT write: allocation fails outright.
+    fat_test_fail_write_after(0);
+    bool wrote = vfs_write_file(fail_path, big, sizeof(big));
+    fat_test_fail_write_after(0xFFFFFFFFU);
+    FatDiskInfo fail_after;
+    if (!fat_get_disk_info(&fail_after) ||
+        wrote || fail_after.free_bytes != fail_before.free_bytes ||
+        vfs_stat(fail_path, &stat))
+    {
+        ok = false;
+    }
+
+    // Fail the link write: one cluster is allocated, then rolled back.
+    fat_test_fail_write_after(1);
+    wrote = vfs_write_file(fail_path, big, sizeof(big));
+    fat_test_fail_write_after(0xFFFFFFFFU);
+    if (!fat_get_disk_info(&fail_after) ||
+        wrote || fail_after.free_bytes != fail_before.free_bytes ||
+        vfs_stat(fail_path, &stat))
+    {
+        ok = false;
+    }
+
     return ok;
 }
 

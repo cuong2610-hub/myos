@@ -37,4 +37,8 @@ bool fat_get_disk_info(FatDiskInfo* out_info);
 // Used by fat_init() and the self-test; does not touch the mounted volume.
 bool fat_validate_bpb(const unsigned char* sector, unsigned int part_lba,
                       unsigned int part_sectors, unsigned int device_sectors);
+
+// Test hook: fail exactly one FAT write after `writes` successful ones.
+// 0xFFFFFFFFU disables it.
+void fat_test_fail_write_after(unsigned int writes);
 const VfsFilesystemOps* fat_get_vfs_ops();
