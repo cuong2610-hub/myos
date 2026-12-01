@@ -1569,6 +1569,9 @@ bool fat_get_disk_info(FatDiskInfo* out_info)
         return false;
     }
 
+    // The free-space scan reads many sectors; share the VFS lock so it cannot
+    // interleave with another task's FAT callback on the static buffers.
+    vfs_lock();
     out_info->drive = fat_vol.drive;
     out_info->part_lba = fat_vol.part_lba;
     out_info->part_sectors = fat_vol.part_sectors;
@@ -1576,6 +1579,7 @@ bool fat_get_disk_info(FatDiskInfo* out_info)
     out_info->cluster_bytes = fat_cluster_bytes();
     out_info->free_bytes = fat_free_bytes();
     out_info->is_fat32 = fat_vol.is_fat32;
+    vfs_unlock();
     return true;
 }
 

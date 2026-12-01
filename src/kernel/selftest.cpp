@@ -977,6 +977,16 @@ static bool test_ustar()
 
 static bool test_vfs()
 {
+    // The filesystem lock must not mask interrupts while a driver holds it,
+    // otherwise a slow ATA poll stalls the timer and every other IRQ.
+    vfs_lock();
+    bool irq_enabled = (read_eflags() & 0x200) != 0;
+    vfs_unlock();
+    if (!irq_enabled)
+    {
+        return false;
+    }
+
     unsigned int open_before = vfs_open_count();
 
     // Verify expected files exist on mounted initrd.

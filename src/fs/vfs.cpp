@@ -1,6 +1,7 @@
 #include "fs/vfs.h"
 #include "arch/cpu.h"
 #include "lib/string.h"
+#include "sched/task.h"
 
 namespace
 {
@@ -16,6 +17,7 @@ struct VfsMount
 
 VfsMount mounts[VFS_MAX_MOUNTS];
 VfsFile open_files[VFS_MAX_OPEN_FILES];
+volatile bool vfs_locked = false;
 
 unsigned int cstr_len_bounded(const char* s, unsigned int max_len)
 {
@@ -129,9 +131,34 @@ void reset_file_slot(int handle)
 
 } // namespace
 
+void vfs_lock()
+{
+    for (;;)
+    {
+        unsigned int lock_flags = irq_save();
+        if (!vfs_locked)
+        {
+            vfs_locked = true;
+            irq_restore(lock_flags);
+            return;
+        }
+        irq_restore(lock_flags);
+        // Another task is inside a filesystem callback. Yield instead of
+        // spinning with interrupts off, so the timer and IRQs keep running.
+        task_yield();
+    }
+}
+
+void vfs_unlock()
+{
+    unsigned int lock_flags = irq_save();
+    vfs_locked = false;
+    irq_restore(lock_flags);
+}
+
 void vfs_init()
 {
-    unsigned int flags = irq_save();
+    vfs_lock();
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
     {
         mounts[i].active = false;
@@ -144,7 +171,7 @@ void vfs_init()
     {
         reset_file_slot(i);
     }
-    irq_restore(flags);
+    vfs_unlock();
 }
 
 bool vfs_normalize_path(const char* input, char* output, unsigned int output_size)
@@ -223,13 +250,13 @@ bool vfs_mount(const char* mount_point, const VfsFilesystemOps* ops, void* fs_ct
         return false;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
 
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
     {
         if (mounts[i].active && string_equal(mounts[i].mount_point, norm_mp))
         {
-            irq_restore(flags);
+            vfs_unlock();
             return false;
         }
     }
@@ -246,7 +273,7 @@ bool vfs_mount(const char* mount_point, const VfsFilesystemOps* ops, void* fs_ct
 
     if (slot < 0)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return false;
     }
 
@@ -256,7 +283,7 @@ bool vfs_mount(const char* mount_point, const VfsFilesystemOps* ops, void* fs_ct
     mounts[slot].ops = ops;
     mounts[slot].fs_ctx = fs_ctx;
 
-    irq_restore(flags);
+    vfs_unlock();
     return true;
 }
 
@@ -268,7 +295,7 @@ bool vfs_unmount(const char* mount_point)
         return false;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
     {
         if (mounts[i].active && string_equal(mounts[i].mount_point, norm_mp))
@@ -277,7 +304,7 @@ bool vfs_unmount(const char* mount_point)
             {
                 if (open_files[f].in_use && open_files[f].mount_index == i)
                 {
-                    irq_restore(flags);
+                    vfs_unlock();
                     return false;
                 }
             }
@@ -286,11 +313,11 @@ bool vfs_unmount(const char* mount_point)
             mounts[i].mount_len = 0;
             mounts[i].ops = 0;
             mounts[i].fs_ctx = 0;
-            irq_restore(flags);
+            vfs_unlock();
             return true;
         }
     }
-    irq_restore(flags);
+    vfs_unlock();
     return false;
 }
 
@@ -307,13 +334,13 @@ int vfs_open(const char* path)
         return -1;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
 
     char rel_path[VFS_MAX_PATH];
     int mount_idx = find_mount_for_path(norm_path, rel_path, VFS_MAX_PATH);
     if (mount_idx < 0)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return -1;
     }
 
@@ -329,7 +356,7 @@ int vfs_open(const char* path)
 
     if (handle < 0)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return -1;
     }
 
@@ -343,14 +370,14 @@ int vfs_open(const char* path)
         ))
     {
         reset_file_slot(handle);
-        irq_restore(flags);
+        vfs_unlock();
         return -1;
     }
 
     open_files[handle].in_use = true;
     open_files[handle].offset = 0;
 
-    irq_restore(flags);
+    vfs_unlock();
     return handle;
 }
 
@@ -365,24 +392,24 @@ int vfs_read(int handle, void* buffer, unsigned int size)
         return -1;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
 
     if (!open_files[handle].in_use)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return -1;
     }
 
     int mount_idx = open_files[handle].mount_index;
     if (mount_idx < 0 || mount_idx >= VFS_MAX_MOUNTS || !mounts[mount_idx].active)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return -1;
     }
 
     if (size == 0 || open_files[handle].offset >= open_files[handle].size)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return 0;
     }
 
@@ -393,7 +420,7 @@ int vfs_read(int handle, void* buffer, unsigned int size)
         size
     );
 
-    irq_restore(flags);
+    vfs_unlock();
     return bytes_read;
 }
 
@@ -404,11 +431,11 @@ int vfs_close(int handle)
         return -1;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
 
     if (!open_files[handle].in_use)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return -1;
     }
 
@@ -420,7 +447,7 @@ int vfs_close(int handle)
     }
 
     reset_file_slot(handle);
-    irq_restore(flags);
+    vfs_unlock();
     return 0;
 }
 
@@ -431,10 +458,10 @@ int vfs_seek(int handle, unsigned int offset)
         return -1;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
     if (!open_files[handle].in_use)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return -1;
     }
 
@@ -447,7 +474,7 @@ int vfs_seek(int handle, unsigned int offset)
         open_files[handle].offset = offset;
     }
 
-    irq_restore(flags);
+    vfs_unlock();
     return (int)open_files[handle].offset;
 }
 
@@ -464,13 +491,13 @@ int vfs_readdir(const char* path, VfsDirEntry* entries, int max_entries)
         return -1;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
 
     char rel_path[VFS_MAX_PATH];
     int mount_idx = find_mount_for_path(norm_path, rel_path, VFS_MAX_PATH);
     if (mount_idx < 0)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return -1;
     }
 
@@ -481,7 +508,7 @@ int vfs_readdir(const char* path, VfsDirEntry* entries, int max_entries)
         max_entries
     );
 
-    irq_restore(flags);
+    vfs_unlock();
     return count;
 }
 
@@ -498,13 +525,13 @@ bool vfs_stat(const char* path, VfsStat* out_stat)
         return false;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
 
     char rel_path[VFS_MAX_PATH];
     int mount_idx = find_mount_for_path(norm_path, rel_path, VFS_MAX_PATH);
     if (mount_idx < 0 || mounts[mount_idx].ops->stat == 0)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return false;
     }
 
@@ -514,7 +541,7 @@ bool vfs_stat(const char* path, VfsStat* out_stat)
         out_stat
     );
 
-    irq_restore(flags);
+    vfs_unlock();
     return ok;
 }
 
@@ -531,13 +558,13 @@ bool vfs_write_file(const char* path, const void* data, unsigned int size)
         return false;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
 
     char rel_path[VFS_MAX_PATH];
     int mount_idx = find_mount_for_path(norm_path, rel_path, VFS_MAX_PATH);
     if (mount_idx < 0 || mounts[mount_idx].ops->write_file == 0)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return false;
     }
 
@@ -548,7 +575,7 @@ bool vfs_write_file(const char* path, const void* data, unsigned int size)
         size
     );
 
-    irq_restore(flags);
+    vfs_unlock();
     return ok;
 }
 
@@ -565,13 +592,13 @@ bool vfs_unlink(const char* path)
         return false;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
 
     char rel_path[VFS_MAX_PATH];
     int mount_idx = find_mount_for_path(norm_path, rel_path, VFS_MAX_PATH);
     if (mount_idx < 0 || mounts[mount_idx].ops->unlink == 0)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return false;
     }
 
@@ -580,7 +607,7 @@ bool vfs_unlink(const char* path)
         rel_path
     );
 
-    irq_restore(flags);
+    vfs_unlock();
     return ok;
 }
 
@@ -597,13 +624,13 @@ bool vfs_mkdir(const char* path)
         return false;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
 
     char rel_path[VFS_MAX_PATH];
     int mount_idx = find_mount_for_path(norm_path, rel_path, VFS_MAX_PATH);
     if (mount_idx < 0 || mounts[mount_idx].ops->mkdir == 0)
     {
-        irq_restore(flags);
+        vfs_unlock();
         return false;
     }
 
@@ -612,13 +639,13 @@ bool vfs_mkdir(const char* path)
         rel_path
     );
 
-    irq_restore(flags);
+    vfs_unlock();
     return ok;
 }
 
 unsigned int vfs_open_count()
 {
-    unsigned int flags = irq_save();
+    vfs_lock();
     unsigned int count = 0;
     for (int i = 0; i < VFS_MAX_OPEN_FILES; i++)
     {
@@ -627,13 +654,13 @@ unsigned int vfs_open_count()
             count++;
         }
     }
-    irq_restore(flags);
+    vfs_unlock();
     return count;
 }
 
 unsigned int vfs_mount_count()
 {
-    unsigned int flags = irq_save();
+    vfs_lock();
     unsigned int count = 0;
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
     {
@@ -642,7 +669,7 @@ unsigned int vfs_mount_count()
             count++;
         }
     }
-    irq_restore(flags);
+    vfs_unlock();
     return count;
 }
 
@@ -653,7 +680,7 @@ bool vfs_get_mount_info(unsigned int index, VfsFsInfo* out_info)
         return false;
     }
 
-    unsigned int flags = irq_save();
+    vfs_lock();
     unsigned int seen = 0;
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
     {
@@ -671,11 +698,11 @@ bool vfs_get_mount_info(unsigned int index, VfsFsInfo* out_info)
             out_info->total_bytes = mounts[i].ops->total_bytes
                 ? mounts[i].ops->total_bytes(mounts[i].fs_ctx)
                 : 0;
-            irq_restore(flags);
+            vfs_unlock();
             return true;
         }
         seen++;
     }
-    irq_restore(flags);
+    vfs_unlock();
     return false;
 }

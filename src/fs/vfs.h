@@ -69,6 +69,12 @@ struct VfsFilesystemOps
     bool (*mkdir)(void* fs_ctx, const char* rel_path);
 };
 
+// Serializes VFS metadata and filesystem callbacks. Acquire this instead of
+// masking interrupts for whole operations: it keeps IRQs enabled while a
+// driver polls the disk, so the timer and other IRQs still fire.
+void vfs_lock();
+void vfs_unlock();
+
 void vfs_init();
 bool vfs_normalize_path(const char* input, char* output, unsigned int output_size);
 bool vfs_mount(const char* mount_point, const VfsFilesystemOps* ops, void* fs_ctx);
