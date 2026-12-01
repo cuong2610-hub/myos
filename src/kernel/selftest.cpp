@@ -141,6 +141,23 @@ static bool test_pmm()
 
     // Double free must not corrupt free page count.
     free_page(p);
+
+    // An E820-reserved page must never be handed back to the allocator.
+    unsigned int reserved = pmm_first_reserved_page();
+    if (reserved != 0)
+    {
+        unsigned int free_before_reserved = free_memory_pages;
+        if (!pmm_page_is_reserved(reserved))
+        {
+            return false;
+        }
+        free_page(reserved);
+        if (free_memory_pages != free_before_reserved)
+        {
+            return false;
+        }
+    }
+
     return free_memory_pages == free_before;
 }
 

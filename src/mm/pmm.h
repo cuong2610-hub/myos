@@ -34,3 +34,9 @@ void mark_memory_range_used(unsigned int start, unsigned int end);
 void init_memory_manager();
 unsigned int alloc_page();
 void free_page(unsigned int address);
+
+// True when the address falls inside an E820-reserved range.
+bool pmm_page_is_reserved(unsigned int address);
+
+// First page inside a recorded reserved range, or 0 when there is none.
+unsigned int pmm_first_reserved_page();

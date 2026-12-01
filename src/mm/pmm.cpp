@@ -11,7 +11,7 @@
 
 unsigned char* memory_bitmap()
 {
-    return &__memory_bitmap_start;
+    return __memory_bitmap_start;
 }
 
 void bitmap_set(
@@ -51,6 +51,15 @@ bool bitmap_test(
 
 unsigned int total_memory_pages = 0;
 unsigned int free_memory_pages = 0;
+
+struct ReservedRange
+{
+    unsigned int start;
+    unsigned int end;
+};
+
+ReservedRange reserved_ranges[32];
+unsigned int reserved_range_count = 0;
 
 void mark_memory_range_free(
     unsigned int start,
@@ -113,11 +122,6 @@ void mark_memory_range_used(
         start = MEMORY_START;
     }
 
-    if (start >= 0x100000000ULL)
-    {
-        return;
-    }
-
     unsigned int first_page = start / PAGE_SIZE;
     unsigned int last_page =
         end / PAGE_SIZE + (end % PAGE_SIZE != 0);
@@ -140,6 +144,10 @@ void mark_memory_range_used(
     }
 }
 
+// E820 data lives at fixed low-memory addresses, so GCC's array-bounds
+// analysis flags every access even though the reads are valid.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
 void init_memory_manager()
 {
     unsigned char* bitmap =
@@ -152,6 +160,7 @@ void init_memory_manager()
 
     total_memory_pages = 0;
     free_memory_pages = 0;
+    reserved_range_count = 0;
 
     unsigned short entry_count =
         *(volatile unsigned short*)
@@ -224,6 +233,14 @@ void init_memory_manager()
             end = start + length;
         }
 
+        if (reserved_range_count < 32 && end > MEMORY_START)
+        {
+            reserved_ranges[reserved_range_count].start =
+                start < MEMORY_START ? MEMORY_START : start;
+            reserved_ranges[reserved_range_count].end = end;
+            reserved_range_count++;
+        }
+
         mark_memory_range_used(start, end);
     }
 
@@ -242,6 +259,8 @@ void init_memory_manager()
         }
     }
 }
+
+#pragma GCC diagnostic pop
 
 unsigned int alloc_page()
 {
@@ -295,6 +314,11 @@ void free_page(
         return;
     }
 
+    if (pmm_page_is_reserved(address))
+    {
+        return;
+    }
+
     unsigned int flags = irq_save();
     if (bitmap_test(page))
     {
@@ -302,6 +326,33 @@ void free_page(
         free_memory_pages++;
     }
     irq_restore(flags);
+}
+
+bool pmm_page_is_reserved(unsigned int address)
+{
+    for (unsigned int i = 0; i < reserved_range_count; i++)
+    {
+        if (address >= reserved_ranges[i].start &&
+            address < reserved_ranges[i].end)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+unsigned int pmm_first_reserved_page()
+{
+    for (unsigned int i = 0; i < reserved_range_count; i++)
+    {
+        unsigned int page =
+            (reserved_ranges[i].start + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        if (page < reserved_ranges[i].end)
+        {
+            return page;
+        }
+    }
+    return 0;
 }
 
 

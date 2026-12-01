@@ -52,7 +52,7 @@ struct InitrdBootInfo
 
 extern "C" unsigned int __bss_start;
 extern "C" unsigned int __bss_end;
-extern "C" unsigned char __memory_bitmap_start;
+extern "C" unsigned char __memory_bitmap_start[];
 extern "C" unsigned int __usertext_start;
 extern "C" unsigned int __usertext_end;
 extern "C" unsigned int __userrodata_start;
