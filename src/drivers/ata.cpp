@@ -42,19 +42,25 @@ bool ata_wait_idle(unsigned short ctrl)
 }
 
 // Polls the alternate status register until the drive leaves BSY and reaches
-// the requested status bits. Returns false on error or timeout.
+// the requested status bits. Returns false on ERR, DF, or timeout. Checking
+// ERR/DF before the success test matters when want is 0: a completion wait
+// that only tests BSY would report success after a failed command.
 bool ata_wait(unsigned short ctrl, unsigned char want)
 {
     for (unsigned int spin = 0; spin < 4000000U; spin++)
     {
         unsigned char status = inb(ctrl);
-        if ((status & 0x80) == 0 && (status & want) == want)
+        if (status & 0x80)
         {
-            return true;
+            continue;
         }
-        if (status & 0x01)
+        if (status & 0x21)
         {
             return false;
+        }
+        if ((status & want) == want)
+        {
+            return true;
         }
     }
     return false;
@@ -158,6 +164,22 @@ bool ata_transfer(
         return false;
     }
 
+    const AtaDriveInfo& info = ata_drives[drive];
+
+    // LBA28 has 28 address bits; anything above would be truncated and alias
+    // onto an unrelated sector. `lba + count` must also stay addressable.
+    if (lba >= 0x10000000U || count > 0x10000000U - lba)
+    {
+        return false;
+    }
+
+    // Reject transfers that run past the end of the drive before issuing a
+    // command, so a bad LBA cannot touch whatever sits outside it.
+    if (lba >= info.size_sectors || count > info.size_sectors - lba)
+    {
+        return false;
+    }
+
     unsigned short io = ata_buses[drive / 2].io;
     unsigned short ctrl = ata_buses[drive / 2].ctrl;
 
@@ -205,7 +227,17 @@ bool ata_transfer(
     }
 
     // Do not let the caller start the next command while the drive is busy.
+    ata_delay_400ns(ctrl);
     bool ok = ata_wait(ctrl, 0);
+
+    // FLUSH CACHE pushes the write out of the drive's volatile buffer. Without
+    // it a crash can leave the FAT or directory pointing at unwritten data.
+    if (ok && write)
+    {
+        outb(io + 7, 0xE7);
+        ata_delay_400ns(ctrl);
+        ok = ata_wait(ctrl, 0);
+    }
 
     irq_restore(flags);
     return ok;

@@ -1,5 +1,6 @@
 #include "kernel/selftest.h"
 #include "arch/cpu.h"
+#include "drivers/ata.h"
 #include "drivers/keyboard.h"
 #include "drivers/pit.h"
 #include "drivers/vga.h"
@@ -1561,6 +1562,20 @@ static bool test_process_info()
 static bool test_fat()
 {
     if (!fat_is_mounted())
+    {
+        return false;
+    }
+
+    // Bounds that must be rejected before touching the drive. A 2^28 LBA
+    // would otherwise alias to sector 0 because only 28 bits are sent.
+    FatDiskInfo disk_info;
+    const AtaDriveInfo* drive_info = 0;
+    unsigned char probe[512];
+    if (!fat_get_disk_info(&disk_info) ||
+        (drive_info = ata_get_drive(disk_info.drive)) == 0 ||
+        !drive_info->present ||
+        ata_read_sectors(disk_info.drive, 0x10000000U, 1, probe) ||
+        ata_read_sectors(disk_info.drive, drive_info->size_sectors, 1, probe))
     {
         return false;
     }

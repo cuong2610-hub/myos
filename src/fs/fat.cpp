@@ -234,7 +234,14 @@ bool fat_chain_alloc(unsigned int clusters, unsigned int* out_first)
 
         if (previous != 0)
         {
-            fat_fat_set(previous, cluster);
+            if (!fat_fat_set(previous, cluster))
+            {
+                // The new cluster was allocated but never linked; free it and
+                // the partial chain so no cluster is leaked.
+                fat_fat_set(cluster, 0);
+                fat_free_chain(first);
+                return false;
+            }
         }
         else
         {
