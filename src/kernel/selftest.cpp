@@ -1559,6 +1559,82 @@ static bool test_process_info()
     return ok && exited && free_memory_pages == free_before;
 }
 
+static void st_put16(unsigned char* p, unsigned int v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static void st_put32(unsigned char* p, unsigned int v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static bool test_fat_bpb()
+{
+    unsigned char s[512];
+
+    for (int i = 0; i < 512; i++) s[i] = 0;
+    s[510] = 0x55;
+    s[511] = 0xAA;
+    st_put16(s + 11, 512);
+    s[13] = 1;
+    st_put16(s + 14, 32);
+    s[16] = 2;
+    st_put32(s + 32, 131072);
+    st_put32(s + 36, 1100);
+    st_put32(s + 44, 2);
+
+    // Valid FAT32: partition ends exactly at the drive end.
+    if (!fat_validate_bpb(s, 2048, 131072, 2048 + 131072)) return false;
+
+    // Partition one sector past the drive.
+    if (fat_validate_bpb(s, 2048, 131072, 2048 + 131072 - 1)) return false;
+
+    // FAT too small for cluster_count + 2.
+    st_put32(s + 36, 100);
+    if (fat_validate_bpb(s, 2048, 131072, 2048 + 131072)) return false;
+    st_put32(s + 36, 1100);
+
+    // Layout arithmetic would overflow.
+    st_put32(s + 36, 0x80000000U);
+    if (fat_validate_bpb(s, 2048, 131072, 2048 + 131072)) return false;
+    st_put32(s + 36, 1100);
+
+    // Root cluster outside the data region.
+    st_put32(s + 44, 128842);
+    if (fat_validate_bpb(s, 2048, 131072, 2048 + 131072)) return false;
+    st_put32(s + 44, 2);
+
+    // FAT32 with a 16-bit total field set.
+    st_put16(s + 19, 1);
+    if (fat_validate_bpb(s, 2048, 131072, 2048 + 131072)) return false;
+    st_put16(s + 19, 0);
+
+    // Valid FAT16.
+    for (int i = 0; i < 512; i++) s[i] = 0;
+    s[510] = 0x55;
+    s[511] = 0xAA;
+    st_put16(s + 11, 512);
+    s[13] = 1;
+    st_put16(s + 14, 1);
+    s[16] = 2;
+    st_put16(s + 17, 512);
+    st_put16(s + 19, 32768);
+    st_put16(s + 22, 128);
+
+    if (!fat_validate_bpb(s, 0, 32768, 32768)) return false;
+
+    // FAT16 with a FAT too small for its clusters.
+    st_put16(s + 22, 32);
+    if (fat_validate_bpb(s, 0, 32768, 32768)) return false;
+
+    return true;
+}
+
 static bool test_fat()
 {
     if (!fat_is_mounted())
@@ -1668,6 +1744,11 @@ static bool test_fat()
     FatDiskInfo final_info;
     if (!fat_get_disk_info(&final_info) ||
         final_info.free_bytes < before.free_bytes)
+    {
+        ok = false;
+    }
+
+    if (!test_fat_bpb())
     {
         ok = false;
     }

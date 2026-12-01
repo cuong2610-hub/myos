@@ -1407,7 +1407,13 @@ bool fat_mount_partition(
         return false;
     }
 
-    unsigned int bytes_per_sector = fat_rd16(fat_sector + 11);
+    const AtaDriveInfo* info = ata_get_drive(drive);
+    if (info == 0 || !info->present ||
+        !fat_validate_bpb(fat_sector, part_lba, part_sectors, info->size_sectors))
+    {
+        return false;
+    }
+
     unsigned int sectors_per_cluster = fat_sector[13];
     unsigned int reserved = fat_rd16(fat_sector + 14);
     unsigned int fat_count = fat_sector[16];
@@ -1421,46 +1427,12 @@ bool fat_mount_partition(
     // FAT32 leaves the 16-bit root-entry and FAT-size fields zero.
     bool is_fat32 = root_entries == 0 && fat_size16 == 0 && fat_size32 != 0;
     unsigned int fat_size = is_fat32 ? fat_size32 : fat_size16;
-
-    if (bytes_per_sector != FAT_SECTOR_SIZE ||
-        sectors_per_cluster == 0 ||
-        (sectors_per_cluster & (sectors_per_cluster - 1)) != 0 ||
-        sectors_per_cluster > 64 ||
-        reserved == 0 || fat_count == 0 || fat_count > 2 ||
-        fat_size == 0 ||
-        (is_fat32 ? root_cluster < 2 : root_entries == 0))
-    {
-        return false;
-    }
-
     unsigned int total = total16 != 0 ? total16 : total32;
-    if (total == 0 || total > part_sectors)
-    {
-        return false;
-    }
-
     unsigned int root_dir_sectors = is_fat32
         ? 0
         : (root_entries * 32 + FAT_SECTOR_SIZE - 1) / FAT_SECTOR_SIZE;
     unsigned int first_data = reserved + fat_count * fat_size + root_dir_sectors;
-
-    if (first_data >= total)
-    {
-        return false;
-    }
-
     unsigned int clusters = (total - first_data) / sectors_per_cluster;
-
-    // FAT16 covers 4085..65524 clusters; FAT32 starts at 65525. FAT12 is
-    // rejected here because MyOS does not implement it.
-    if (clusters < 4085)
-    {
-        return false;
-    }
-    if (!is_fat32 && clusters >= 65525)
-    {
-        return false;
-    }
 
     fat_vol.mounted = true;
     fat_vol.drive = drive;
@@ -1481,6 +1453,114 @@ bool fat_mount_partition(
 }
 
 } // namespace
+
+bool fat_validate_bpb(
+    const unsigned char* sector,
+    unsigned int part_lba,
+    unsigned int part_sectors,
+    unsigned int device_sectors
+)
+{
+    if (sector == 0 || part_sectors == 0 ||
+        part_lba >= device_sectors ||
+        part_sectors > device_sectors - part_lba)
+    {
+        return false;
+    }
+
+    if (sector[510] != 0x55 || sector[511] != 0xAA)
+    {
+        return false;
+    }
+
+    unsigned int bytes_per_sector = fat_rd16(sector + 11);
+    unsigned int sectors_per_cluster = sector[13];
+    unsigned int reserved = fat_rd16(sector + 14);
+    unsigned int fat_count = sector[16];
+    unsigned int root_entries = fat_rd16(sector + 17);
+    unsigned int total16 = fat_rd16(sector + 19);
+    unsigned int fat_size16 = fat_rd16(sector + 22);
+    unsigned int total32 = fat_rd32(sector + 32);
+    unsigned int fat_size32 = fat_rd32(sector + 36);
+    unsigned int root_cluster = fat_rd32(sector + 44);
+
+    // FAT32 leaves the 16-bit root-entry and FAT-size fields zero.
+    bool is_fat32 = root_entries == 0 && fat_size16 == 0 && fat_size32 != 0;
+    unsigned int fat_size = is_fat32 ? fat_size32 : fat_size16;
+
+    if (bytes_per_sector != FAT_SECTOR_SIZE ||
+        sectors_per_cluster == 0 ||
+        (sectors_per_cluster & (sectors_per_cluster - 1)) != 0 ||
+        sectors_per_cluster > 64 ||
+        reserved == 0 || fat_count == 0 || fat_count > 2 ||
+        fat_size == 0 ||
+        (is_fat32 ? root_cluster < 2 : root_entries == 0) ||
+        (is_fat32 && total16 != 0))
+    {
+        return false;
+    }
+
+    unsigned int total = total16 != 0 ? total16 : total32;
+    if (total == 0 || total > part_sectors)
+    {
+        return false;
+    }
+
+    unsigned int root_dir_sectors = is_fat32
+        ? 0
+        : (root_entries * 32 + FAT_SECTOR_SIZE - 1) / FAT_SECTOR_SIZE;
+
+    // Check the layout one addition at a time so a 32-bit FAT size cannot wrap.
+    if (fat_size > 0xFFFFFFFFU / fat_count)
+    {
+        return false;
+    }
+    unsigned int fat_total = fat_count * fat_size;
+    if (reserved > total || fat_total > total - reserved)
+    {
+        return false;
+    }
+    unsigned int first_data = reserved + fat_total;
+    if (root_dir_sectors > total - first_data)
+    {
+        return false;
+    }
+    first_data += root_dir_sectors;
+    if (first_data >= total)
+    {
+        return false;
+    }
+
+    unsigned int clusters = (total - first_data) / sectors_per_cluster;
+
+    // FAT16 covers 4085..65524 clusters; FAT32 starts at 65525. FAT12 is
+    // rejected here because MyOS does not implement it.
+    if (clusters < 4085)
+    {
+        return false;
+    }
+    if (is_fat32 != (clusters >= 65525))
+    {
+        return false;
+    }
+
+    // The FAT must have an entry for every cluster plus the two reserved
+    // entries. Divide instead of multiplying a 32-bit sector count by 512.
+    unsigned int entries_per_sector = FAT_SECTOR_SIZE / (is_fat32 ? 4 : 2);
+    unsigned int needed =
+        (clusters + 2 + entries_per_sector - 1) / entries_per_sector;
+    if (fat_size < needed)
+    {
+        return false;
+    }
+
+    if (is_fat32 && root_cluster >= clusters + 2)
+    {
+        return false;
+    }
+
+    return true;
+}
 
 bool fat_init()
 {

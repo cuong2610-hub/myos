@@ -32,4 +32,9 @@ bool fat_is_mounted();
 FatStatus fat_get_status();
 const char* fat_status_string(FatStatus status);
 bool fat_get_disk_info(FatDiskInfo* out_info);
+
+// Validates a 512-byte FAT boot sector against the partition and drive size.
+// Used by fat_init() and the self-test; does not touch the mounted volume.
+bool fat_validate_bpb(const unsigned char* sector, unsigned int part_lba,
+                      unsigned int part_sectors, unsigned int device_sectors);
 const VfsFilesystemOps* fat_get_vfs_ops();
