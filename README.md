@@ -1,4 +1,4 @@
-# MyOS (v2.9.6)
+# MyOS (v3.0.0)
 
 A freestanding 32-bit x86 Protected Mode operating system kernel written in C++ and NASM assembly, built for QEMU and MSYS2 UCRT64.
 
@@ -44,15 +44,19 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
   - `VFS` layer supporting up to 4 mount points and 16 open file handles (`vfs_open`, `vfs_read`, `vfs_close`, `vfs_seek`, `vfs_readdir`, `vfs_stat`, `vfs_write_file`, `vfs_unlink`, `vfs_mkdir`).
   - Read-only `USTAR` parser validating `ustar` headers, checksums, octal fields, and rejecting malformed sizes or `..` path traversal.
   - `initrd.tar` packed from `initrd/` at build time and mounted at `/` during boot.
-- **Storage (`src/drivers/ata.cpp`, `src/fs/mbr.cpp`, `src/fs/fat.cpp`)**
+- **Storage (`src/drivers/block.cpp`, `ata.cpp`, `ahci.cpp`, `src/fs/partition.cpp`, `gpt.cpp`, `mbr.cpp`, `fat.cpp`)**
+  - Block layer with 64-bit LBA, bounds-checked read/write, and request splitting into backend-sized transfers. Devices are named `ata0..ata3` and `ahci0..ahci3`.
   - ATA PIO driver (LBA28) for primary/secondary master and slave, with `IDENTIFY`, LBA bounds checks, 512-byte sector read/write, `FLUSH CACHE` on writes, and a per-channel lock that yields instead of masking interrupts during the transfer.
+  - AHCI driver: legacy PCI probe for class `01/06/01`, ABAR mapped at `0xFC000000` with `PCD`, port stop/start, `IDENTIFY DEVICE`, and 48-bit `READ/WRITE DMA EXT` plus `FLUSH CACHE EXT`. DMA buffers live in two PMM pages mapped at `0xFB000000`.
+  - Partition layer reads LBA 0 and selects GPT when a protective MBR (`0xEE`) is present, otherwise the four MBR primary entries.
+  - GPT parser validates the `EFI PART` signature, header CRC32, entry-array CRC32, entry size/count and every partition bound; Microsoft Basic Data and EFI System partitions are marked as FAT.
   - MBR primary partition parser (`0x01`/`0x04`/`0x06`/`0x0E` FAT16 and `0x0B`/`0x0C` FAT32 types).
   - Read/write FAT16/FAT32 driver chosen by BPB and cluster count: FAT chain allocation/free, fixed and subdirectory traversal, 8.3 names, file create/truncate/delete, and `mkdir`.
-  - Mount validates the BPB, the FAT capacity for the cluster count, and the partition bounds against the drive before touching data.
+  - Mount validates the BPB, the FAT capacity for the cluster count, and the partition bounds against the device before touching data.
   - `fat_test_fail_write_after()` injects one FAT write failure so the self-test can prove allocation rollback leaves no orphan clusters.
-  - The first FAT16/FAT32 primary partition on any ATA drive is mounted at `/disk`.
-  - `tools/mkfat.cpp` builds a 64 MiB MBR + FAT32 `disk.img` at build time; QEMU attaches it as the primary slave.
-  - Known limit: transfers stay 28-bit LBA PIO through the legacy IDE ports; AHCI and 48-bit LBA arrive with the v3.0 hardware work.
+  - The first FAT16/FAT32 partition on any block device (MBR or GPT) is mounted at `/disk`.
+  - `tools/mkfat.cpp` builds MBR or GPT images (`fat16`, `fat32`, `gpt`); `make test-gpt` and `make test-ahci` exercise the new paths.
+  - Known limit: FAT arithmetic and ATA remain 32-bit/LBA28; AHCI requires LBA48 and moves one sector per command.
 
 ---
 
@@ -75,6 +79,8 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
 | `0x013FF000` | Scratch page mapping window (`PAGE_TABLE_SCRATCH`) |
 | `0x02000000` – `0x03FFFFFF` | Per-process user program window (private PDE 8..15) |
 | `0x03F00000` – `0x03FFFFFF` | Per-process user stack (8 pages, top at `0x04000000`) |
+| `0xFB000000` – `0xFB001FFF` | AHCI DMA memory (two PMM pages: command lists, FIS, command table, sector buffer) |
+| `0xFC000000` – `0xFC002FFF` | AHCI MMIO window (ABAR, `PCD`) |
 | `0xFFC00000` – `0xFFFFFFFF` | Recursive page-table mapping (`0xFFFFF000` = page directory) |
 
 ---
@@ -148,11 +154,13 @@ make run-serial   # Boot in QEMU with COM1 attached to stdio
 make test         # Run both test-boot and test-shell
 make test-boot    # Headless boot smoke test verifying serial.log
 make test-shell   # Headless COM1 shell, VFS, ATA/FAT16/FAT32, Ring 3, and selftest suite
+make test-gpt     # Same suite against a GPT + FAT32 image on IDE
+make test-ahci    # Same suite with the data disk behind an ICH9 AHCI controller
 make debug        # Run QEMU logging interrupts and CPU resets to qemu.log
 make clean        # Remove build/, object/dependency files, binaries, tarballs, disk.img, and logs
 ```
 
-`make` also generates `disk.img` (64 MiB MBR + FAT32) and every QEMU target attaches it as the primary IDE slave. Override with `make DISK_MB=32 DISK_FS=fat32`; FAT32 needs at least ~34 MiB. `make DISK_MB=16 DISK_FS=fat16` still produces the old FAT16 image (8–512 MiB). CI runs the full QEMU suite on both the default FAT32 image and a 16 MiB FAT16 image.
+`make` also generates `disk.img` (64 MiB MBR + FAT32) and every QEMU target attaches it as the primary IDE slave. Override with `make DISK_MB=32 DISK_FS=fat32`; FAT32 needs at least ~34 MiB. `make DISK_MB=16 DISK_FS=fat16` still produces the old FAT16 image (8–512 MiB); `DISK_FS=gpt` produces a GPT + FAT32 image. Delete `disk.img` first or the existing image is reused. CI runs the full QEMU suite on the default FAT32 image, a 16 MiB FAT16 image, a GPT image, and an AHCI disk.
 
 Toolchain variables (`CXX`, `NASM`, `LD`, `OBJCOPY`, `TAR`, `QEMU`, `QEMU_FLAGS`) can be overridden on the `make` command line, for example:
 
@@ -168,7 +176,7 @@ make test QEMU=/path/to/qemu-system-i386
 | :--- | :--- | :--- |
 | **General** | `help` | List available commands |
 | | `clear`, `cls` | Clear the VGA screen |
-| | `about`, `ver` | Display OS and kernel version (`MyOS v2.9.6`) |
+| | `about`, `ver` | Display OS and kernel version (`MyOS v3.0.0`) |
 | | `ticks`, `uptime` | Show PIT tick count (`100 Hz`) and uptime in seconds |
 | | `mouse` | Show PS/2 mouse presence, coordinates, wheel, and buttons |
 | | `echo <text>` | Print text to the console |
@@ -189,7 +197,7 @@ make test QEMU=/path/to/qemu-system-i386
 | **Filesystem** | `ls [dir]` | List directory entries in the VFS (defaults to `/`) |
 | | `cat <file>` | Print contents of a file from the VFS |
 | | `fsinfo` | Display `initrd` boot metadata, VFS mounts, and open handle count |
-| | `disk` | Show ATA drives, FAT16/FAT32 mount and type, partition LBA, cluster size, and free space |
+| | `disk` | Show block devices, partition table (MBR/GPT), FAT16/FAT32 mount, partition LBA, cluster size, and free space |
 | | `mkfile <path> [text]` | Create or overwrite a file (write support is the FAT `/disk` mount) |
 | | `mkdir <path>` | Create a directory on the FAT `/disk` mount |
 | | `rm <path>` | Remove a FAT file or empty directory |

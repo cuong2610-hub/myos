@@ -99,6 +99,14 @@ bool page_map(
     return page_map_flags(virtual_address, physical_address, PAGE_FLAGS_KERNEL);
 }
 
+bool page_map_mmio(
+    unsigned int virtual_address,
+    unsigned int physical_address
+)
+{
+    return page_map_flags(virtual_address, physical_address, PAGE_FLAGS_MMIO);
+}
+
 bool page_map_user_readonly(
     unsigned int virtual_address,
     unsigned int physical_address

@@ -1,5 +1,6 @@
 #include "drivers/ata.h"
 #include "arch/cpu.h"
+#include "drivers/block.h"
 #include "sched/task.h"
 
 namespace
@@ -20,6 +21,10 @@ AtaDriveInfo ata_drives[ATA_MAX_DRIVES];
 bool ata_ready = false;
 
 // One lock per channel: drives 0/1 share bus 0, drives 2/3 share bus 1.
+// shortcut: a task killed while preempted inside a transfer dies holding the
+// lock and hangs later disk I/O; fixing that needs a kernel-critical-section
+// guard in task_kill (shared with vfs_lock) - upgrade when user tasks get
+// killable disk I/O paths.
 volatile bool ata_channel_locked[2] = { false, false };
 bool last_transfer_irqs_enabled = false;
 
@@ -280,6 +285,72 @@ bool ata_last_transfer_irqs_enabled()
     return last_transfer_irqs_enabled;
 }
 
+namespace
+{
+
+bool ata_block_read(
+    void* ctx,
+    unsigned long long lba,
+    unsigned int count,
+    void* buffer
+)
+{
+    if (lba > 0xFFFFFFFFULL || count > 255)
+    {
+        return false;
+    }
+    return ata_read_sectors(
+        (int)(unsigned long)ctx,
+        (unsigned int)lba,
+        (unsigned char)count,
+        buffer
+    );
+}
+
+bool ata_block_write(
+    void* ctx,
+    unsigned long long lba,
+    unsigned int count,
+    const void* buffer
+)
+{
+    if (lba > 0xFFFFFFFFULL || count > 255)
+    {
+        return false;
+    }
+    return ata_write_sectors(
+        (int)(unsigned long)ctx,
+        (unsigned int)lba,
+        (unsigned char)count,
+        buffer
+    );
+}
+
+void ata_register_block_devices()
+{
+    for (int i = 0; i < ATA_MAX_DRIVES; i++)
+    {
+        if (!ata_drives[i].present)
+        {
+            continue;
+        }
+
+        BlockDevice device = {};
+        device.name[0] = 'a';
+        device.name[1] = 't';
+        device.name[2] = 'a';
+        device.name[3] = (char)('0' + i);
+        device.sectors = ata_drives[i].size_sectors;
+        device.max_request = 255;
+        device.read = ata_block_read;
+        device.write = ata_block_write;
+        device.ctx = (void*)(unsigned long)i;
+        block_register(&device);
+    }
+}
+
+} // namespace
+
 bool ata_init()
 {
     if (ata_ready)
@@ -293,6 +364,7 @@ bool ata_init()
     }
 
     ata_ready = true;
+    ata_register_block_devices();
     return ata_drives[0].present || ata_drives[1].present ||
            ata_drives[2].present || ata_drives[3].present;
 }

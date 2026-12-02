@@ -424,9 +424,11 @@ static void shell_cmd_disk(
           COLOR_GREEN);
     print(vga, cursor_x, cursor_y, "  type       : ", COLOR_WHITE);
     print(vga, cursor_x, cursor_y, info.is_fat32 ? "FAT32\n" : "FAT16\n", COLOR_YELLOW);
-    print(vga, cursor_x, cursor_y, "  drive      : hd", COLOR_WHITE);
-    print_number(vga, cursor_x, cursor_y, (unsigned int)info.drive, COLOR_YELLOW);
-    print(vga, cursor_x, cursor_y, " partition @ LBA ", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, "  device     : ", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, info.device_name, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n  table      : ", COLOR_WHITE);
+    print(vga, cursor_x, cursor_y, info.gpt ? "GPT\n" : "MBR\n", COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "  partition  : LBA ", COLOR_WHITE);
     print_number(vga, cursor_x, cursor_y, info.part_lba, COLOR_YELLOW);
     print(vga, cursor_x, cursor_y, "\n  size       : ", COLOR_WHITE);
     print_number(vga, cursor_x, cursor_y, info.total_sectors / 2, COLOR_YELLOW);
@@ -867,7 +869,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS v2.9.6\n",
+            "\nMyOS v3.0.0\n",
             COLOR_CYAN
         );
 
@@ -936,7 +938,7 @@ void run_command(
             vga,
             cursor_x,
             cursor_y,
-            "\nMyOS kernel v2.9.6\n",
+            "\nMyOS kernel v3.0.0\n",
             COLOR_CYAN
         );
 

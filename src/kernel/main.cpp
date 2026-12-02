@@ -76,7 +76,7 @@ extern "C" void _start()
         vga,
         cursor_x,
         cursor_y,
-        "              MyOS v2.9.6\n",
+        "              MyOS v3.0.0\n",
         COLOR_GREEN
     );
     print(
@@ -150,6 +150,9 @@ extern "C" void _start()
               disk.is_fat32 ? "Disk: FAT32 mounted at /disk ("
                             : "Disk: FAT16 mounted at /disk (",
               COLOR_WHITE);
+        print(vga, cursor_x, cursor_y, disk.gpt ? "GPT, " : "MBR, ", COLOR_CYAN);
+        print(vga, cursor_x, cursor_y, disk.device_name, COLOR_CYAN);
+        print(vga, cursor_x, cursor_y, ", ", COLOR_WHITE);
         print_number(vga, cursor_x, cursor_y, disk.total_sectors / 2, COLOR_YELLOW);
         print(vga, cursor_x, cursor_y, " KiB, ", COLOR_WHITE);
         print_number(vga, cursor_x, cursor_y, disk.free_bytes, COLOR_YELLOW);

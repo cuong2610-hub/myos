@@ -26,6 +26,34 @@ void put32(std::vector<unsigned char>& image, unsigned int offset, unsigned int 
     image[offset + 3] = (unsigned char)((value >> 24) & 0xFF);
 }
 
+void put64(
+    std::vector<unsigned char>& image,
+    unsigned int offset,
+    unsigned long long value
+)
+{
+    put32(image, offset, (unsigned int)(value & 0xFFFFFFFFULL));
+    put32(image, offset + 4, (unsigned int)(value >> 32));
+}
+
+unsigned int crc32(
+    const unsigned char* data,
+    unsigned int length,
+    unsigned int crc
+)
+{
+    for (unsigned int i = 0; i < length; i++)
+    {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++)
+        {
+            unsigned int mask = 0U - (crc & 1U);
+            crc = (crc >> 1) ^ (0xEDB88320U & mask);
+        }
+    }
+    return crc;
+}
+
 void put_bytes(
     std::vector<unsigned char>& image,
     unsigned int offset,
@@ -76,7 +104,7 @@ int main(int argc, char** argv)
     {
         std::fprintf(
             stderr,
-            "usage: %s <output.img> [size_mib] [fat16|fat32]\n",
+            "usage: %s <output.img> [size_mib] [fat16|fat32|gpt]\n",
             argv[0]
         );
         return 1;
@@ -84,6 +112,7 @@ int main(int argc, char** argv)
 
     const char* kind = (argc == 4) ? argv[3] : "fat32";
     bool fat32;
+    bool gpt = false;
     if (std::strcmp(kind, "fat32") == 0)
     {
         fat32 = true;
@@ -92,9 +121,14 @@ int main(int argc, char** argv)
     {
         fat32 = false;
     }
+    else if (std::strcmp(kind, "gpt") == 0)
+    {
+        fat32 = true;
+        gpt = true;
+    }
     else
     {
-        std::fprintf(stderr, "filesystem must be fat16 or fat32\n");
+        std::fprintf(stderr, "filesystem must be fat16, fat32 or gpt\n");
         return 1;
     }
 
@@ -115,7 +149,9 @@ int main(int argc, char** argv)
     }
 
     unsigned int total_sectors = size_mib * 2048;
-    unsigned int part_sectors = total_sectors - PART_START_LBA;
+    // GPT reserves the last 33 sectors for the backup entry array and header.
+    unsigned int part_sectors =
+        total_sectors - PART_START_LBA - (gpt ? 34 : 0);
 
     unsigned int reserved_sectors = fat32 ? 32 : 1;
     unsigned int fat_count = 2;
@@ -258,6 +294,99 @@ int main(int argc, char** argv)
             image[boot + 6 * SECTOR + i] = image[boot + i];
             image[boot + 7 * SECTOR + i] = image[fsinfo + i];
         }
+    }
+
+    if (gpt)
+    {
+        static const unsigned char basic_data_guid[16] = {
+            0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
+            0x87, 0xC0, 0x68, 0xB6, 0xB6, 0x26, 0x99, 0xC7
+        };
+
+        // Protective MBR: one 0xEE entry covering the disk.
+        for (unsigned int i = 446; i < 510; i++)
+        {
+            image[i] = 0;
+        }
+        unsigned int entry = 446;
+        image[entry + 1] = 0xFE;
+        image[entry + 2] = 0xFF;
+        image[entry + 3] = 0xFF;
+        image[entry + 4] = 0xEE;
+        image[entry + 5] = 0xFE;
+        image[entry + 6] = 0xFF;
+        image[entry + 7] = 0xFF;
+        put32(image, entry + 8, 1);
+        unsigned int protective_sectors = total_sectors - 1;
+        if (protective_sectors > 0xFFFFFFFFU)
+        {
+            protective_sectors = 0xFFFFFFFFU;
+        }
+        put32(image, entry + 12, protective_sectors);
+
+        unsigned int entries_offset = 2 * SECTOR;
+        for (unsigned int i = 0; i < 128 * 128; i++)
+        {
+            image[entries_offset + i] = 0;
+        }
+        for (unsigned int i = 0; i < 16; i++)
+        {
+            image[entries_offset + i] = basic_data_guid[i];
+            image[entries_offset + 16 + i] = (unsigned char)(0x10 + i);
+        }
+        put64(image, entries_offset + 32, PART_START_LBA);
+        put64(image, entries_offset + 40, total_sectors - 34);
+        put32(image, entries_offset + 48, 0);
+        put_bytes(image, entries_offset + 56, "M\0y\0O\0S\0", 8);
+
+        unsigned int entries_crc =
+            crc32(&image[entries_offset], 128 * 128, 0xFFFFFFFFU) ^
+            0xFFFFFFFFU;
+
+        unsigned int header = 1 * SECTOR;
+        for (unsigned int i = 0; i < SECTOR; i++)
+        {
+            image[header + i] = 0;
+        }
+        put_bytes(image, header + 0, "EFI PART", 8);
+        put32(image, header + 8, 0x00010000);
+        put32(image, header + 12, 92);
+        put32(image, header + 16, 0);
+        put64(image, header + 24, 1);
+        put64(image, header + 32, total_sectors - 1);
+        put64(image, header + 40, 34);
+        put64(image, header + 48, total_sectors - 34);
+        for (unsigned int i = 0; i < 16; i++)
+        {
+            image[header + 56 + i] = (unsigned char)(0x40 + i);
+        }
+        put64(image, header + 72, 2);
+        put32(image, header + 80, 128);
+        put32(image, header + 84, 128);
+        put32(image, header + 88, entries_crc);
+        unsigned int header_crc =
+            crc32(&image[header], 92, 0xFFFFFFFFU) ^ 0xFFFFFFFFU;
+        put32(image, header + 16, header_crc);
+
+        // Backup entry array and header at the end of the disk.
+        unsigned int backup_entries = (total_sectors - 33) * SECTOR;
+        for (unsigned int i = 0; i < 128 * 128; i++)
+        {
+            image[backup_entries + i] = image[entries_offset + i];
+        }
+
+        unsigned int backup_header = (total_sectors - 1) * SECTOR;
+        for (unsigned int i = 0; i < 92; i++)
+        {
+            image[backup_header + i] = image[header + i];
+        }
+        put64(image, backup_header + 24, total_sectors - 1);
+        put64(image, backup_header + 32, 1);
+        put64(image, backup_header + 72, total_sectors - 33);
+        put32(image, backup_header + 16, 0);
+        unsigned int backup_crc =
+            crc32(&image[backup_header], 92, 0xFFFFFFFFU) ^ 0xFFFFFFFFU;
+        put32(image, backup_header + 16, backup_crc);
     }
 
     std::FILE* file = std::fopen(argv[1], "wb");

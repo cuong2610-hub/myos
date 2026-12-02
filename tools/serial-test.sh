@@ -14,17 +14,22 @@ QEMU_BIN="${QEMU:-qemu-system-i386}"
 LOG="serial-shell.log"
 
 DISK_FS="${DISK_FS:-fat32}"
+EXPECT_GPT=0
 case "$DISK_FS" in
     fat16) DISK_LABEL=FAT16 ;;
     fat32) DISK_LABEL=FAT32 ;;
+    gpt) DISK_LABEL=FAT32; EXPECT_GPT=1 ;;
     *) echo "TEST FAIL: unsupported DISK_FS='$DISK_FS'" >&2; exit 1 ;;
 esac
 
+QEMU_MACHINE="${QEMU_MACHINE:-}"
+DISK_ARGS="${DISK_ARGS:--drive format=raw,file=disk.img,if=ide,index=1}"
+
 rm -f "$LOG"
 
-"$QEMU_BIN" \
+"$QEMU_BIN" $QEMU_MACHINE \
     -drive format=raw,file=os-image.bin \
-    -drive format=raw,file=disk.img,if=ide,index=1 \
+    $DISK_ARGS \
     -no-reboot -no-shutdown -display none -monitor none \
     -serial "tcp:127.0.0.1:${PORT},server" \
     >/dev/null 2>&1 &
@@ -152,9 +157,9 @@ check_absent()
     fi
 }
 
-check_present "MyOS v2.9.6" "boot banner"
+check_present "MyOS v3.0.0" "boot banner"
 check_present "Available commands:" "help output"
-check_present "MyOS kernel v2.9.6" "ver output"
+check_present "MyOS kernel v3.0.0" "ver output"
 check_present "kfree: OK" "heap command output"
 check_present "Mapped virtual 0x40000000" "map command output"
 check_present "Unmapped 0x40000000" "unmap command output"
@@ -183,10 +188,13 @@ check_present "/ -> ustar" "fsinfo VFS root mount"
 check_present "hello.txt" "ls hello.txt output"
 check_present "readme.txt" "ls readme.txt output"
 check_present "Hello from MyOS initrd filesystem!" "cat hello.txt output"
-check_present "MyOS v2.9.6 - Initrd Filesystem" "cat readme.txt output"
+check_present "MyOS v3.0.0 - Initrd Filesystem" "cat readme.txt output"
 check_present "cat: '/missing.txt': file not found" "missing file error output"
 check_present "Disk: ${DISK_LABEL} mounted at /disk" "${DISK_LABEL} boot mount"
 check_present "${DISK_LABEL} mounted at /disk" "disk command output"
+if [ "$EXPECT_GPT" -eq 1 ]; then
+    check_present "Disk: FAT32 mounted at /disk (GPT" "GPT boot mount"
+fi
 check_present "mkfile: '/disk/toolongname.txt': write failed" "long 8.3 name rejected"
 check_present "Wrote 11 bytes to /disk/note.txt" "mkfile command output"
 check_present "Wrote 3 bytes to /disk/second.txt" "second mkfile after rm"

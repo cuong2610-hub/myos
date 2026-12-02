@@ -12,6 +12,7 @@
 #define HEAP_START 0x01000000
 
 #define PAGE_FLAGS_KERNEL 0x003
+#define PAGE_FLAGS_MMIO   0x013
 #define PAGE_FLAGS_USER 0x004
 #define PAGE_FLAGS_USER_RO 0x005
 #define PAGE_FLAGS_USER_RW 0x007
@@ -20,6 +21,7 @@ extern volatile bool paging_enabled;
 
 void init_paging();
 bool page_map(unsigned int virtual_address, unsigned int physical_address);
+bool page_map_mmio(unsigned int virtual_address, unsigned int physical_address);
 bool page_map_user_readonly(unsigned int virtual_address, unsigned int physical_address);
 bool page_map_replace(
     unsigned int virtual_address,

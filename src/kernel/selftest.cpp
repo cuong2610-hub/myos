@@ -1,6 +1,7 @@
 #include "kernel/selftest.h"
 #include "arch/cpu.h"
 #include "drivers/ata.h"
+#include "drivers/block.h"
 #include "drivers/keyboard.h"
 #include "drivers/pit.h"
 #include "drivers/vga.h"
@@ -1648,6 +1649,49 @@ static bool test_fat_bpb()
     // FAT16 with a FAT too small for its clusters.
     st_put16(s + 22, 32);
     if (fat_validate_bpb(s, 0, 32768, 32768)) return false;
+    st_put16(s + 22, 128);
+
+    // FAT16-sized cluster count declared as FAT32.
+    st_put16(s + 19, 0);
+    st_put32(s + 32, 20032);
+    st_put16(s + 17, 0);
+    st_put16(s + 22, 0);
+    st_put32(s + 36, 200);
+    st_put32(s + 44, 2);
+    if (fat_validate_bpb(s, 0, 65535, 65535)) return false;
+
+    // FAT32-sized cluster count declared as FAT16 (32-bit total field).
+    for (int i = 0; i < 512; i++) s[i] = 0;
+    s[510] = 0x55;
+    s[511] = 0xAA;
+    st_put16(s + 11, 512);
+    s[13] = 1;
+    st_put16(s + 14, 1);
+    s[16] = 2;
+    st_put16(s + 17, 512);
+    st_put32(s + 32, 70000);
+    st_put16(s + 22, 300);
+    if (fat_validate_bpb(s, 0, 70000, 70000)) return false;
+
+    // FAT12-sized cluster count is rejected.
+    st_put32(s + 32, 0);
+    st_put16(s + 19, 4289);
+    st_put16(s + 22, 128);
+    if (fat_validate_bpb(s, 0, 32768, 32768)) return false;
+
+    // Cluster count near the 32-bit sector limit: the capacity math
+    // (clusters + 2 + entries - 1) must not wrap into acceptance.
+    for (int i = 0; i < 512; i++) s[i] = 0;
+    s[510] = 0x55;
+    s[511] = 0xAA;
+    st_put16(s + 11, 512);
+    s[13] = 1;
+    st_put16(s + 14, 32);
+    s[16] = 2;
+    st_put32(s + 32, 0xFFFFFFFFU);
+    st_put32(s + 36, 1);
+    st_put32(s + 44, 2);
+    if (fat_validate_bpb(s, 0, 0xFFFFFFFFU, 0xFFFFFFFFU)) return false;
 
     return true;
 }
@@ -1662,17 +1706,29 @@ static bool test_fat()
     // Bounds that must be rejected before touching the drive. A 2^28 LBA
     // would otherwise alias to sector 0 because only 28 bits are sent.
     FatDiskInfo disk_info;
-    const AtaDriveInfo* drive_info = 0;
     unsigned char probe[512];
-    if (!fat_get_disk_info(&disk_info) ||
-        (drive_info = ata_get_drive(disk_info.drive)) == 0 ||
-        !drive_info->present ||
-        !ata_read_sectors(disk_info.drive, 0, 1, probe) ||
-        !ata_last_transfer_irqs_enabled() ||
-        ata_read_sectors(disk_info.drive, 0x10000000U, 1, probe) ||
-        ata_read_sectors(disk_info.drive, drive_info->size_sectors, 1, probe))
+    if (!fat_get_disk_info(&disk_info) || disk_info.device == 0 ||
+        !block_read(disk_info.device, 0, 1, probe) ||
+        block_read(disk_info.device, disk_info.device->sectors, 1, probe))
     {
         return false;
+    }
+
+    // ATA keeps its own LBA28 bound and interrupt checks.
+    for (int drive = 0; drive < ATA_MAX_DRIVES; drive++)
+    {
+        const AtaDriveInfo* info = ata_get_drive(drive);
+        if (info == 0 || !info->present)
+        {
+            continue;
+        }
+        if (!ata_read_sectors(drive, 0, 1, probe) ||
+            !ata_last_transfer_irqs_enabled() ||
+            ata_read_sectors(drive, 0x10000000U, 1, probe) ||
+            ata_read_sectors(drive, info->size_sectors, 1, probe))
+        {
+            return false;
+        }
     }
 
     const char* path = "/disk/SELFTEST.TXT";
@@ -1804,8 +1860,9 @@ static bool test_fat()
         ok = false;
     }
 
-    // Fail the link write: one cluster is allocated, then rolled back.
-    fat_test_fail_write_after(1);
+    // Fail the link write (3rd FAT write: A=EOC, B=EOC, then A->B), so both
+    // clusters are allocated and the link rollback branch runs.
+    fat_test_fail_write_after(2);
     wrote = big != 0 && vfs_write_file(fail_path, big, big_size);
     fat_test_fail_write_after(0xFFFFFFFFU);
     if (!fat_get_disk_info(&fail_after) ||
@@ -1844,7 +1901,7 @@ bool run_selftest_suite(
         return false;
     }
 
-    print(vga, cursor_x, cursor_y, "\nRunning MyOS v2.9.6 self-tests...\n", COLOR_CYAN);
+    print(vga, cursor_x, cursor_y, "\nRunning MyOS v3.0.0 self-tests...\n", COLOR_CYAN);
 
     bool all_ok = true;
 

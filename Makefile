@@ -197,6 +197,20 @@ test-boot: os-image.bin $(DISK_IMG)
 test-shell: os-image.bin $(DISK_IMG)
 	@QEMU="$(QEMU)" DISK_FS="$(DISK_FS)" bash tools/serial-test.sh
 
+# GPT image on the default IDE controller.
+test-gpt: os-image.bin
+	@$(RM) -f $(DISK_IMG)
+	@$(MAKE) --no-print-directory DISK_FS=gpt $(DISK_IMG)
+	@QEMU="$(QEMU)" DISK_FS=gpt bash tools/serial-test.sh
+
+# AHCI: OS image stays on IDE, the data disk is on an added ICH9 controller.
+test-ahci: os-image.bin
+	@$(RM) -f $(DISK_IMG)
+	@$(MAKE) --no-print-directory DISK_FS=fat32 $(DISK_IMG)
+	@QEMU="$(QEMU)" DISK_FS=fat32 \
+		DISK_ARGS="-device ich9-ahci,id=ahci -drive id=disk,format=raw,file=$(DISK_IMG),if=none -device ide-hd,drive=disk,bus=ahci.1" \
+		bash tools/serial-test.sh
+
 debug: os-image.bin $(DISK_IMG)
 	$(QEMU) -drive format=raw,file=os-image.bin $(DISK_DRIVE) $(QEMU_FLAGS) -d int,cpu_reset -D qemu.log
 
@@ -206,4 +220,4 @@ clean:
 
 -include $(DEPS)
 
-.PHONY: all run run-serial test test-boot test-shell debug clean
+.PHONY: all run run-serial test test-boot test-shell test-gpt test-ahci debug clean

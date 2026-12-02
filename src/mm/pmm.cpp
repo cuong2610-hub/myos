@@ -332,8 +332,10 @@ bool pmm_page_is_reserved(unsigned int address)
 {
     for (unsigned int i = 0; i < reserved_range_count; i++)
     {
-        if (address >= reserved_ranges[i].start &&
-            address < reserved_ranges[i].end)
+        // Overlap, not containment: an unaligned range start marks its head
+        // page used, so that page must stay reserved too.
+        if (address < reserved_ranges[i].end &&
+            address + PAGE_SIZE > reserved_ranges[i].start)
         {
             return true;
         }

@@ -5,7 +5,7 @@
 enum FatStatus
 {
     FAT_STATUS_NONE = 0,
-    FAT_STATUS_NO_ATA,
+    FAT_STATUS_NO_DEVICE,
     FAT_STATUS_NO_MBR,
     FAT_STATUS_NO_FAT,
     FAT_STATUS_BAD_BPB,
@@ -15,13 +15,15 @@ enum FatStatus
 
 struct FatDiskInfo
 {
-    int drive;
+    const struct BlockDevice* device;
+    const char* device_name;
     unsigned int part_lba;
     unsigned int part_sectors;
     unsigned int total_sectors;
     unsigned int cluster_bytes;
     unsigned int free_bytes;
     bool is_fat32;
+    bool gpt;
 };
 
 // Probes ATA drives, finds the first FAT16/FAT32 primary partition, and mounts

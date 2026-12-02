@@ -1,7 +1,7 @@
 #include "fs/fat.h"
 #include "arch/cpu.h"
-#include "drivers/ata.h"
-#include "fs/mbr.h"
+#include "drivers/block.h"
+#include "fs/partition.h"
 
 namespace
 {
@@ -15,8 +15,8 @@ const unsigned int FAT_NAME_MAX = 13;
 struct FatVolume
 {
     bool mounted;
-    int drive;
-    unsigned int part_lba;
+    const BlockDevice* device;
+    unsigned long long part_lba;
     unsigned int part_sectors;
     unsigned int total_sectors;
     unsigned int reserved_sectors;
@@ -28,6 +28,7 @@ struct FatVolume
     unsigned int cluster_count;
     unsigned int root_cluster;
     bool is_fat32;
+    bool gpt;
     unsigned char sectors_per_cluster;
 };
 
@@ -99,12 +100,12 @@ unsigned int fat_eoc_value()
 
 bool fat_read_lba(unsigned int lba, void* buffer)
 {
-    return ata_read_sectors(fat_vol.drive, fat_vol.part_lba + lba, 1, buffer);
+    return block_read(fat_vol.device, fat_vol.part_lba + lba, 1, buffer);
 }
 
 bool fat_write_lba(unsigned int lba, const void* buffer)
 {
-    return ata_write_sectors(fat_vol.drive, fat_vol.part_lba + lba, 1, buffer);
+    return block_write(fat_vol.device, fat_vol.part_lba + lba, 1, buffer);
 }
 
 unsigned int fat_cluster_to_lba(unsigned int cluster)
@@ -223,7 +224,12 @@ void fat_free_chain(unsigned int first_cluster)
     while (fat_cluster_valid(cluster) && guard++ < fat_vol.cluster_count)
     {
         unsigned int next = fat_fat_get(cluster);
-        fat_fat_set(cluster, 0);
+        // Stop on a failed unlink: freeing past it would strand the rest of
+        // the chain.
+        if (!fat_fat_set(cluster, 0))
+        {
+            return;
+        }
         cluster = next;
     }
 }
@@ -1405,12 +1411,17 @@ const VfsFilesystemOps fat_vfs_ops = {
 };
 
 bool fat_mount_partition(
-    int drive,
+    const BlockDevice* device,
     unsigned int part_lba,
     unsigned int part_sectors
 )
 {
-    if (!ata_read_sectors(drive, part_lba, 1, fat_sector))
+    if (device == 0 || device->sectors > 0xFFFFFFFFULL)
+    {
+        return false;
+    }
+
+    if (!block_read(device, part_lba, 1, fat_sector))
     {
         return false;
     }
@@ -1420,9 +1431,9 @@ bool fat_mount_partition(
         return false;
     }
 
-    const AtaDriveInfo* info = ata_get_drive(drive);
-    if (info == 0 || !info->present ||
-        !fat_validate_bpb(fat_sector, part_lba, part_sectors, info->size_sectors))
+    if (!fat_validate_bpb(
+            fat_sector, part_lba, part_sectors,
+            (unsigned int)device->sectors))
     {
         return false;
     }
@@ -1448,7 +1459,7 @@ bool fat_mount_partition(
     unsigned int clusters = (total - first_data) / sectors_per_cluster;
 
     fat_vol.mounted = true;
-    fat_vol.drive = drive;
+    fat_vol.device = device;
     fat_vol.part_lba = part_lba;
     fat_vol.part_sectors = part_sectors;
     fat_vol.total_sectors = total;
@@ -1552,6 +1563,11 @@ bool fat_validate_bpb(
     {
         return false;
     }
+    // Cap below the 32-bit edge so `clusters + 2 + entries - 1` cannot wrap.
+    if (clusters > 0x0FFFFFF0U)
+    {
+        return false;
+    }
     if (is_fat32 != (clusters >= 65525))
     {
         return false;
@@ -1583,51 +1599,58 @@ void fat_test_fail_write_after(unsigned int writes)
 bool fat_init()
 {
     fat_vol.mounted = false;
+    // A stale countdown from an earlier test would fail a later real write.
+    fat_fail_write_after = 0xFFFFFFFFU;
     fat_status = FAT_STATUS_NONE;
 
-    if (!ata_init())
+    if (block_init() == 0)
     {
-        fat_status = FAT_STATUS_NO_ATA;
+        fat_status = FAT_STATUS_NO_DEVICE;
         return false;
     }
 
-    bool saw_mbr = false;
+    bool saw_partition = false;
 
-    for (int drive = 0; drive < ATA_MAX_DRIVES; drive++)
+    for (unsigned int dev_index = 0; dev_index < block_count(); dev_index++)
     {
-        const AtaDriveInfo* info = ata_get_drive(drive);
-        if (info == 0 || !info->present)
-        {
-            continue;
-        }
-        if (!ata_read_sectors(drive, 0, 1, fat_sector))
+        const BlockDevice* device = block_get(dev_index);
+        if (device == 0)
         {
             continue;
         }
 
-        MbrPartition parts[MBR_MAX_PARTITIONS];
-        int count = mbr_parse(fat_sector, parts);
+        Partition parts[PARTITION_MAX];
+        bool is_gpt = false;
+        unsigned int count =
+            partition_scan(device, parts, PARTITION_MAX, &is_gpt);
         if (count == 0)
         {
             continue;
         }
-        saw_mbr = true;
+        saw_partition = true;
 
-        for (int i = 0; i < MBR_MAX_PARTITIONS; i++)
+        for (unsigned int i = 0; i < count; i++)
         {
-            if (parts[i].type == 0 || parts[i].sectors == 0)
-            {
-                continue;
-            }
-            if (!mbr_is_fat_type(parts[i].type))
+            if (!parts[i].is_fat)
             {
                 continue;
             }
 
-            if (fat_mount_partition(drive, parts[i].lba_start, parts[i].sectors))
+            // The FAT driver still uses 32-bit sector arithmetic.
+            if (parts[i].lba_start > 0xFFFFFFFFULL ||
+                parts[i].sectors > 0xFFFFFFFFULL)
+            {
+                continue;
+            }
+
+            if (fat_mount_partition(
+                    device,
+                    (unsigned int)parts[i].lba_start,
+                    (unsigned int)parts[i].sectors))
             {
                 if (vfs_mount("/disk", fat_get_vfs_ops(), &fat_vol))
                 {
+                    fat_vol.gpt = is_gpt;
                     fat_status = FAT_STATUS_MOUNTED;
                     return true;
                 }
@@ -1639,7 +1662,7 @@ bool fat_init()
         }
     }
 
-    fat_status = saw_mbr ? FAT_STATUS_NO_FAT : FAT_STATUS_NO_MBR;
+    fat_status = saw_partition ? FAT_STATUS_NO_FAT : FAT_STATUS_NO_MBR;
     return false;
 }
 
@@ -1658,7 +1681,7 @@ const char* fat_status_string(FatStatus status)
     switch (status)
     {
         case FAT_STATUS_MOUNTED:     return "MOUNTED";
-        case FAT_STATUS_NO_ATA:      return "NO_ATA";
+        case FAT_STATUS_NO_DEVICE:   return "NO_DEVICE";
         case FAT_STATUS_NO_MBR:      return "NO_MBR";
         case FAT_STATUS_NO_FAT:    return "NO_FAT";
         case FAT_STATUS_BAD_BPB:     return "BAD_BPB";
@@ -1677,13 +1700,15 @@ bool fat_get_disk_info(FatDiskInfo* out_info)
     // The free-space scan reads many sectors; share the VFS lock so it cannot
     // interleave with another task's FAT callback on the static buffers.
     vfs_lock();
-    out_info->drive = fat_vol.drive;
-    out_info->part_lba = fat_vol.part_lba;
+    out_info->device = fat_vol.device;
+    out_info->device_name = fat_vol.device->name;
+    out_info->part_lba = (unsigned int)fat_vol.part_lba;
     out_info->part_sectors = fat_vol.part_sectors;
     out_info->total_sectors = fat_vol.total_sectors;
     out_info->cluster_bytes = fat_cluster_bytes();
     out_info->free_bytes = fat_free_bytes();
     out_info->is_fat32 = fat_vol.is_fat32;
+    out_info->gpt = fat_vol.gpt;
     vfs_unlock();
     return true;
 }

@@ -43,6 +43,14 @@ jobs:
           rm -f disk.img
           make DISK_MB=16 DISK_FS=fat16 test
 
+      - name: Run GPT QEMU tests
+        run: |
+          make test-gpt
+
+      - name: Run AHCI QEMU tests
+        run: |
+          make test-ahci
+
       - name: Upload serial logs on failure
         if: failure()
         uses: actions/upload-artifact@v4

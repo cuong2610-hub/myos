@@ -49,8 +49,14 @@ v3.0 – Storage & 64-bit Architecture
 •	CI chạy bộ test QEMU trên cả ảnh FAT16 16 MiB và FAT32 mặc định.
 •	PMM ghi nhớ các range E820 reserved và không giải phóng chúng; dọn file thừa.
 
+Đã triển khai (v3.0.0 - Block Devices, GPT & AHCI):
+•	Block device layer 64-bit LBA, kiểm tra biên và chia nhỏ request; ATA đăng ký ata0..ata3.
+•	Partition layer tự chọn GPT (protective MBR 0xEE) hoặc MBR; GPT kiểm tra CRC32 header và entry array.
+•	AHCI driver: PCI probe, ABAR MMIO, IDENTIFY, READ/WRITE DMA EXT 48-bit, FLUSH CACHE EXT; đăng ký ahci0..ahci3.
+•	FAT mount quét mọi block device và partition MBR/GPT; boot/disk hiển thị tên thiết bị và loại bảng.
+•	Tool mkfat thêm mode gpt; test QEMU cho GPT và AHCI.
+
 Còn lại của v3.0:
-•	GPT, AHCI.
 •	x86_64 long mode, UEFI boot, mở rộng địa chỉ bộ nhớ.
 Tại sao phải chuyển 64-bit?
 MyOS hiện tại là hệ điều hành 32-bit. Nếu muốn hướng tới máy tính hiện đại, hỗ trợ bộ nhớ lớn và phần cứng mới, x86_64 nên được triển khai sớm, trước khi hệ sinh thái ứng dụng phát triển quá nhiều.
