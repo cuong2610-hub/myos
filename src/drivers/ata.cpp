@@ -27,6 +27,7 @@ bool ata_ready = false;
 // killable disk I/O paths.
 volatile bool ata_channel_locked[2] = { false, false };
 bool last_transfer_irqs_enabled = false;
+const unsigned int ATA_MAX_RETRIES = 2;
 
 void ata_lock(int bus)
 {
@@ -74,6 +75,14 @@ bool ata_wait_idle(unsigned short ctrl)
         }
     }
     return false;
+}
+
+void ata_reset_bus(unsigned short ctrl)
+{
+    outb(ctrl, 0x04);
+    ata_delay_400ns(ctrl);
+    outb(ctrl, 0x00);
+    (void)ata_wait_idle(ctrl);
 }
 
 // Polls the alternate status register until the drive leaves BSY and reaches
@@ -222,56 +231,65 @@ bool ata_transfer(
     ata_lock(bus);
     last_transfer_irqs_enabled = (read_eflags() & 0x200) != 0;
 
-    outb(io + 6, (unsigned char)(0xE0 | ((drive & 1) << 4) |
-                                 ((lba >> 24) & 0x0F)));
-    ata_delay_400ns(ctrl);
-
-    // Wait for the previous command to finish instead of failing instantly.
-    if (!ata_wait_idle(ctrl))
+    bool ok = false;
+    for (unsigned int attempt = 0; attempt <= ATA_MAX_RETRIES; attempt++)
     {
-        ata_unlock(bus);
-        return false;
-    }
-
-    outb(io + 2, count);
-    outb(io + 3, (unsigned char)(lba & 0xFF));
-    outb(io + 4, (unsigned char)((lba >> 8) & 0xFF));
-    outb(io + 5, (unsigned char)((lba >> 16) & 0xFF));
-    outb(io + 7, write ? 0x30 : 0x20);
-
-    unsigned short* ptr = (unsigned short*)buffer;
-    for (unsigned char sector = 0; sector < count; sector++)
-    {
-        if (!ata_wait(ctrl, 0x08))
-        {
-            ata_unlock(bus);
-            return false;
-        }
-
-        if (write)
-        {
-            outsw(io, ptr, 256);
-        }
-        else
-        {
-            insw(io, ptr, 256);
-        }
-
-        ptr += 256;
+        outb(io + 6, (unsigned char)(0xE0 | ((drive & 1) << 4) |
+                                     ((lba >> 24) & 0x0F)));
         ata_delay_400ns(ctrl);
-    }
 
-    // Do not let the caller start the next command while the drive is busy.
-    ata_delay_400ns(ctrl);
-    bool ok = ata_wait(ctrl, 0);
+        if (ata_wait_idle(ctrl))
+        {
+            outb(io + 2, count);
+            outb(io + 3, (unsigned char)(lba & 0xFF));
+            outb(io + 4, (unsigned char)((lba >> 8) & 0xFF));
+            outb(io + 5, (unsigned char)((lba >> 16) & 0xFF));
+            outb(io + 7, write ? 0x30 : 0x20);
 
-    // FLUSH CACHE pushes the write out of the drive's volatile buffer. Without
-    // it a crash can leave the FAT or directory pointing at unwritten data.
-    if (ok && write)
-    {
-        outb(io + 7, 0xE7);
-        ata_delay_400ns(ctrl);
-        ok = ata_wait(ctrl, 0);
+            unsigned short* ptr = (unsigned short*)buffer;
+            ok = true;
+            for (unsigned char sector = 0; sector < count; sector++)
+            {
+                if (!ata_wait(ctrl, 0x08))
+                {
+                    ok = false;
+                    break;
+                }
+
+                if (write)
+                {
+                    outsw(io, ptr, 256);
+                }
+                else
+                {
+                    insw(io, ptr, 256);
+                }
+
+                ptr += 256;
+                ata_delay_400ns(ctrl);
+            }
+
+            if (ok)
+            {
+                // Do not let the caller start the next command while busy.
+                ata_delay_400ns(ctrl);
+                ok = ata_wait(ctrl, 0);
+            }
+
+            // FLUSH CACHE makes completed sector writes durable.
+            if (ok && write)
+            {
+                outb(io + 7, 0xE7);
+                ata_delay_400ns(ctrl);
+                ok = ata_wait(ctrl, 0);
+            }
+        }
+
+        if (ok || attempt == ATA_MAX_RETRIES)
+        {
+            break;
+        }
+        ata_reset_bus(ctrl);
     }
 
     ata_unlock(bus);
