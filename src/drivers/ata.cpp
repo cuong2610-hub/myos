@@ -380,8 +380,13 @@ bool ata_transfer(
             }
         }
 
-        if (ok || attempt == ATA_MAX_RETRIES)
+        if (ok)
         {
+            break;
+        }
+        if (attempt == ATA_MAX_RETRIES)
+        {
+            (void)ata_reset_bus(bus, drive);
             break;
         }
         flags = irq_save();

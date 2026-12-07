@@ -712,8 +712,13 @@ bool ahci_transfer(
                 }
             }
 
-            if (completed || attempt == AHCI_MAX_RETRIES)
+            if (completed)
             {
+                break;
+            }
+            if (attempt == AHCI_MAX_RETRIES)
+            {
+                (void)ahci_reset_port(port, slot);
                 break;
             }
             flags = irq_save();
