@@ -1,6 +1,7 @@
 #include "kernel/selftest.h"
 #include "arch/cpu.h"
 #include "drivers/ata.h"
+#include "drivers/ahci.h"
 #include "drivers/block.h"
 #include "drivers/keyboard.h"
 #include "drivers/pit.h"
@@ -1801,6 +1802,57 @@ static bool test_fat()
     }
 
     if (ata_present && !ata_recovery_tested)
+    {
+        return false;
+    }
+
+    bool ahci_recovery_tested = false;
+    bool ahci_present = false;
+    for (unsigned int i = 0; i < block_count(); i++)
+    {
+        const BlockDevice* device = block_get(i);
+        if (device == 0 || device->name[0] != 'a' ||
+            device->name[1] != 'h' || device->name[2] != 'c' ||
+            device->name[3] != 'i')
+        {
+            continue;
+        }
+        ahci_present = true;
+        if (device->reset_gen == 0)
+        {
+            return false;
+        }
+
+        AhciStats before;
+        AhciStats after;
+        unsigned int generation_before = *device->reset_gen;
+        ahci_get_stats(&before);
+        ahci_test_fail_next(1);
+        bool recovered = block_read(device, 0, 1, probe);
+        ahci_test_fail_next(0);
+        ahci_get_stats(&after);
+        if (!recovered || after.retries != before.retries + 1 ||
+            after.resets != before.resets + 1 ||
+            *device->reset_gen != generation_before + 1)
+        {
+            return false;
+        }
+
+        before = after;
+        ahci_test_fail_next(AHCI_MAX_RETRIES + 1);
+        bool persistent_failed = !block_read(device, 0, 1, probe);
+        ahci_test_fail_next(0);
+        ahci_get_stats(&after);
+        if (!persistent_failed || after.retries <= before.retries ||
+            after.resets <= before.resets ||
+            after.io_errors != before.io_errors + 1)
+        {
+            return false;
+        }
+        ahci_recovery_tested = true;
+        break;
+    }
+    if (ahci_present && !ahci_recovery_tested)
     {
         return false;
     }

@@ -1,6 +1,7 @@
 #include "drivers/ahci.h"
 #include "arch/cpu.h"
 #include "drivers/block.h"
+#include "drivers/pit.h"
 #include "mm/paging.h"
 #include "mm/pmm.h"
 #include "sched/task.h"
@@ -28,6 +29,7 @@ const unsigned int PORT_IE = 0x14;
 const unsigned int PORT_CMD = 0x18;
 const unsigned int PORT_TFD = 0x20;
 const unsigned int PORT_SSTS = 0x28;
+const unsigned int PORT_SCTL = 0x2C;
 const unsigned int PORT_SERR = 0x30;
 const unsigned int PORT_CI = 0x38;
 
@@ -35,6 +37,7 @@ const unsigned int PORT_CI = 0x38;
 const unsigned int CMD_ST = 0x0001;
 const unsigned int CMD_FRE = 0x0010;
 const unsigned int CMD_CR = 0x8000;
+const unsigned int CMD_FR = 0x4000;
 
 // PxIS
 const unsigned int IS_TFES = 0x40000000;
@@ -43,13 +46,15 @@ const unsigned int IS_TFES = 0x40000000;
 const unsigned int TFD_ERR = 0x01;
 const unsigned int TFD_BSY = 0x80;
 
-const unsigned int AHCI_TIMEOUT = 4000000;
+const unsigned int AHCI_TIMEOUT_TICKS = 500;
+const unsigned int AHCI_SPIN_LIMIT = 4000000U;
 
 struct AhciPort
 {
     unsigned int hba_port;
     unsigned int slot;
     unsigned long long sectors;
+    volatile unsigned int reset_gen;
     char model[41];
 };
 
@@ -57,6 +62,11 @@ AhciPort ahci_ports[AHCI_MAX_DEVICES];
 unsigned int ahci_port_count = 0;
 bool ahci_ready = false;
 volatile bool ahci_locked = false;
+volatile unsigned int ahci_retries = 0;
+volatile unsigned int ahci_resets = 0;
+volatile unsigned int ahci_reset_failures = 0;
+volatile unsigned int ahci_io_errors = 0;
+volatile unsigned int ahci_injected_failures = 0;
 
 // Two mapped pages hold the per-slot command lists/FIS buffers and the
 // shared command table/DMA sector. Each structure stays inside its page.
@@ -105,6 +115,147 @@ void ahci_write(unsigned int offset, unsigned int value)
 unsigned int port_base(unsigned int port)
 {
     return 0x100 + port * 0x80;
+}
+
+bool ahci_wait_register(
+    unsigned int port,
+    unsigned int offset,
+    unsigned int mask,
+    unsigned int value,
+    unsigned int timeout_ticks
+)
+{
+    unsigned int start = timer_ticks;
+    unsigned int last_tick = start;
+    unsigned int stagnant_spins = 0;
+    bool timed = (read_eflags() & 0x200) != 0;
+    unsigned int base = port_base(port);
+
+    for (unsigned int spin = 0; timed || spin < AHCI_SPIN_LIMIT; spin++)
+    {
+        if ((ahci_read(base + offset) & mask) == value)
+        {
+            return true;
+        }
+        if (!timed)
+        {
+            continue;
+        }
+
+        unsigned int now = timer_ticks;
+        if ((unsigned int)(now - start) >= timeout_ticks)
+        {
+            return false;
+        }
+        if (now == last_tick)
+        {
+            if (++stagnant_spins >= AHCI_SPIN_LIMIT)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            last_tick = now;
+            stagnant_spins = 0;
+        }
+        if (scheduler_enabled && (spin & 0x3FFU) == 0x3FFU)
+        {
+            task_yield();
+        }
+    }
+    return false;
+}
+
+bool ahci_wait_command(unsigned int port)
+{
+    unsigned int base = port_base(port);
+    unsigned int start = timer_ticks;
+    unsigned int last_tick = start;
+    unsigned int stagnant_spins = 0;
+    bool timed = (read_eflags() & 0x200) != 0;
+
+    for (unsigned int spin = 0; timed || spin < AHCI_SPIN_LIMIT; spin++)
+    {
+        unsigned int interrupt_status = ahci_read(base + PORT_IS);
+        unsigned int task_file = ahci_read(base + PORT_TFD);
+        if (interrupt_status & IS_TFES)
+        {
+            return false;
+        }
+        if ((ahci_read(base + PORT_CI) & 1U) == 0)
+        {
+            return (task_file & (TFD_ERR | 0x20)) == 0;
+        }
+        if (!timed)
+        {
+            continue;
+        }
+
+        unsigned int now = timer_ticks;
+        if ((unsigned int)(now - start) >= AHCI_TIMEOUT_TICKS)
+        {
+            return false;
+        }
+        if (now == last_tick)
+        {
+            if (++stagnant_spins >= AHCI_SPIN_LIMIT)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            last_tick = now;
+            stagnant_spins = 0;
+        }
+        if (scheduler_enabled && (spin & 0x3FFU) == 0x3FFU)
+        {
+            task_yield();
+        }
+    }
+    return false;
+}
+
+void ahci_delay_reset()
+{
+    if ((read_eflags() & 0x200) == 0)
+    {
+        for (unsigned int spin = 0; spin < 1000000U; spin++)
+        {
+            asm volatile("pause");
+        }
+    }
+    else
+    {
+        unsigned int start = timer_ticks;
+        unsigned int last_tick = start;
+        unsigned int stagnant_spins = 0;
+        for (unsigned int spin = 0; spin < AHCI_SPIN_LIMIT; spin++)
+        {
+            unsigned int now = timer_ticks;
+            if ((unsigned int)(now - start) >= 1)
+            {
+                break;
+            }
+            if (now == last_tick)
+            {
+                if (++stagnant_spins >= AHCI_SPIN_LIMIT)
+                {
+                    break;
+                }
+            }
+            else
+            {
+                last_tick = now;
+                stagnant_spins = 0;
+            }
+            if (scheduler_enabled && (spin & 0x3FFU) == 0x3FFU)
+            {
+                task_yield();
+            }
+        }
+    }
 }
 
 void ahci_lock()
@@ -310,35 +461,15 @@ bool ahci_command(
     ahci_write(base + PORT_IS, 0xFFFFFFFFU);
     ahci_write(base + PORT_SERR, 0xFFFFFFFFU);
 
-    for (unsigned int spin = 0; spin < AHCI_TIMEOUT; spin++)
-    {
-        if ((ahci_read(base + PORT_TFD) & TFD_BSY) == 0)
-        {
-            break;
-        }
-    }
-    if (ahci_read(base + PORT_TFD) & TFD_BSY)
+    if (!ahci_wait_register(
+            port, PORT_TFD, TFD_BSY, 0, AHCI_TIMEOUT_TICKS))
     {
         return false;
     }
 
     ahci_write(base + PORT_CI, 1);
 
-    bool completed = false;
-    for (unsigned int spin = 0; spin < AHCI_TIMEOUT; spin++)
-    {
-        if (ahci_read(base + PORT_IS) & IS_TFES)
-        {
-            break;
-        }
-        if ((ahci_read(base + PORT_CI) & 1) == 0)
-        {
-            completed = true;
-            break;
-        }
-    }
-
-    if (!completed)
+    if (!ahci_wait_command(port))
     {
         return false;
     }
@@ -352,34 +483,62 @@ bool ahci_command(
     return true;
 }
 
-bool ahci_port_start(unsigned int port, unsigned int slot)
+bool ahci_stop_command(unsigned int port)
 {
     unsigned int base = port_base(port);
-
-    if ((ahci_read(base + PORT_SSTS) & 0x0F) != 3)
-    {
-        return false;
-    }
-
     unsigned int command = ahci_read(base + PORT_CMD);
     command &= ~CMD_ST;
     ahci_write(base + PORT_CMD, command);
-
-    for (unsigned int spin = 0; spin < AHCI_TIMEOUT; spin++)
-    {
-        if ((ahci_read(base + PORT_CMD) & CMD_CR) == 0)
-        {
-            break;
-        }
-    }
-    if (ahci_read(base + PORT_CMD) & CMD_CR)
+    if (!ahci_wait_register(
+            port, PORT_CMD, CMD_CR, 0, AHCI_TIMEOUT_TICKS))
     {
         return false;
     }
+    return true;
+}
 
-    command = ahci_read(base + PORT_CMD);
+bool ahci_port_stop(unsigned int port)
+{
+    unsigned int base = port_base(port);
+    if (!ahci_stop_command(port))
+    {
+        return false;
+    }
+    unsigned int command = ahci_read(base + PORT_CMD);
     command &= ~CMD_FRE;
     ahci_write(base + PORT_CMD, command);
+    return ahci_wait_register(port, PORT_CMD, CMD_FR, 0, AHCI_TIMEOUT_TICKS);
+}
+
+bool ahci_start_command(unsigned int port)
+{
+    unsigned int base = port_base(port);
+    unsigned int command = ahci_read(base + PORT_CMD);
+    if ((command & CMD_FRE) == 0)
+    {
+        command |= CMD_FRE;
+        ahci_write(base + PORT_CMD, command);
+        if (!ahci_wait_register(
+                port, PORT_CMD, CMD_FR, CMD_FR, AHCI_TIMEOUT_TICKS))
+        {
+            return false;
+        }
+    }
+
+    command = ahci_read(base + PORT_CMD) | CMD_ST;
+    ahci_write(base + PORT_CMD, command);
+    return ahci_wait_register(
+        port, PORT_CMD, CMD_CR, CMD_CR, AHCI_TIMEOUT_TICKS);
+}
+
+bool ahci_port_start(unsigned int port, unsigned int slot)
+{
+    unsigned int base = port_base(port);
+    if ((ahci_read(base + PORT_SSTS) & 0x0F) != 3 ||
+        !ahci_port_stop(port))
+    {
+        return false;
+    }
 
     ahci_write(base + PORT_CLB, ahci_cmd_phys + slot * 1024);
     ahci_write(base + PORT_CLBU, 0);
@@ -389,11 +548,49 @@ bool ahci_port_start(unsigned int port, unsigned int slot)
     ahci_write(base + PORT_IS, 0xFFFFFFFFU);
     ahci_write(base + PORT_SERR, 0xFFFFFFFFU);
 
-    command = ahci_read(base + PORT_CMD);
-    command |= CMD_FRE | CMD_ST;
-    ahci_write(base + PORT_CMD, command);
+    return ahci_start_command(port);
+}
 
-    return true;
+bool ahci_reset_port(unsigned int port, unsigned int slot)
+{
+    AhciPort* info = &ahci_ports[slot];
+    unsigned int flags = irq_save();
+    info->reset_gen = info->reset_gen + 1;
+    ahci_resets = ahci_resets + 1;
+    irq_restore(flags);
+
+    unsigned int base = port_base(port);
+    ahci_write(base + PORT_IS, 0xFFFFFFFFU);
+    ahci_write(base + PORT_SERR, 0xFFFFFFFFU);
+    if (!ahci_stop_command(port))
+    {
+        flags = irq_save();
+        ahci_reset_failures = ahci_reset_failures + 1;
+        irq_restore(flags);
+        return false;
+    }
+
+    unsigned int control = ahci_read(base + PORT_SCTL);
+    ahci_write(base + PORT_SCTL, (control & ~0x0FU) | 1U);
+    ahci_delay_reset();
+    ahci_write(base + PORT_SCTL, control & ~0x0FU);
+
+    bool link_ready = ahci_wait_register(
+        port, PORT_SSTS, 0x0FU, 3, AHCI_TIMEOUT_TICKS * 2);
+    ahci_write(base + PORT_IS, 0xFFFFFFFFU);
+    ahci_write(base + PORT_SERR, 0xFFFFFFFFU);
+    bool restarted = link_ready;
+    restarted = restarted && ahci_wait_register(
+        port, PORT_TFD, TFD_BSY | TFD_ERR | 0x08, 0,
+        AHCI_TIMEOUT_TICKS);
+    restarted = restarted && ahci_start_command(port);
+    if (!restarted)
+    {
+        flags = irq_save();
+        ahci_reset_failures = ahci_reset_failures + 1;
+        irq_restore(flags);
+    }
+    return restarted;
 }
 
 bool ahci_identify(unsigned int port, unsigned int slot)
@@ -476,36 +673,65 @@ bool ahci_transfer(
 
     for (unsigned int i = 0; i < count; i++)
     {
-        if (write)
+        bool completed = false;
+        for (unsigned int attempt = 0; attempt <= AHCI_MAX_RETRIES; attempt++)
         {
-            for (unsigned int b = 0; b < AHCI_SECTOR_SIZE; b++)
+            unsigned int flags = irq_save();
+            bool injected = ahci_injected_failures != 0;
+            if (injected)
             {
-                dma[b] = cursor[b];
+                ahci_injected_failures = ahci_injected_failures - 1;
+            }
+            irq_restore(flags);
+
+            completed = !injected;
+            if (completed)
+            {
+                if (write)
+                {
+                    for (unsigned int b = 0; b < AHCI_SECTOR_SIZE; b++)
+                    {
+                        dma[b] = cursor[b];
+                    }
+                }
+
+                completed = ahci_command(
+                    port, slot, write ? 0x35 : 0x25,
+                    lba + i, 1, write, true);
+                if (completed && write)
+                {
+                    // Push the sector out of the drive's volatile write cache.
+                    completed = ahci_command(port, slot, 0xEA, 0, 0, false, false);
+                }
+                else if (completed)
+                {
+                    for (unsigned int b = 0; b < AHCI_SECTOR_SIZE; b++)
+                    {
+                        cursor[b] = dma[b];
+                    }
+                }
+            }
+
+            if (completed || attempt == AHCI_MAX_RETRIES)
+            {
+                break;
+            }
+            flags = irq_save();
+            ahci_retries = ahci_retries + 1;
+            irq_restore(flags);
+            if (!ahci_reset_port(port, slot))
+            {
+                break;
             }
         }
 
-        if (!ahci_command(port, slot, write ? 0x35 : 0x25,
-                          lba + i, 1, write, true))
+        if (!completed)
         {
+            unsigned int flags = irq_save();
+            ahci_io_errors = ahci_io_errors + 1;
+            irq_restore(flags);
             ahci_unlock();
             return false;
-        }
-
-        if (write)
-        {
-            // Push the sector out of the drive's volatile write cache.
-            if (!ahci_command(port, slot, 0xEA, 0, 0, false, false))
-            {
-                ahci_unlock();
-                return false;
-            }
-        }
-        else
-        {
-            for (unsigned int b = 0; b < AHCI_SECTOR_SIZE; b++)
-            {
-                cursor[b] = dma[b];
-            }
         }
 
         cursor += AHCI_SECTOR_SIZE;
@@ -540,6 +766,27 @@ bool ahci_block_write(
 }
 
 } // namespace
+
+void ahci_get_stats(AhciStats* out)
+{
+    if (out == 0)
+    {
+        return;
+    }
+    unsigned int flags = irq_save();
+    out->retries = ahci_retries;
+    out->resets = ahci_resets;
+    out->reset_failures = ahci_reset_failures;
+    out->io_errors = ahci_io_errors;
+    irq_restore(flags);
+}
+
+void ahci_test_fail_next(unsigned int attempts)
+{
+    unsigned int flags = irq_save();
+    ahci_injected_failures = attempts;
+    irq_restore(flags);
+}
 
 unsigned int ahci_init()
 {
@@ -588,6 +835,7 @@ unsigned int ahci_init()
         device.max_request = 1;
         device.read = ahci_block_read;
         device.write = ahci_block_write;
+        device.reset_gen = &ahci_ports[slot].reset_gen;
         device.ctx = (void*)(unsigned long)((port << 8) | slot);
 
         if (!block_register(&device))

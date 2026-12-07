@@ -16,6 +16,7 @@
 #include "fs/initrd.h"
 #include "fs/fat.h"
 #include "drivers/ata.h"
+#include "drivers/ahci.h"
 #include "lib/string.h"
 #include "user/demo.h"
 
@@ -417,6 +418,18 @@ static void shell_cmd_disk(
     print_number(vga, cursor_x, cursor_y, ata_stats.reset_failures, COLOR_YELLOW);
     print(vga, cursor_x, cursor_y, ", I/O errors ", COLOR_WHITE);
     print_number(vga, cursor_x, cursor_y, ata_stats.io_errors, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
+    AhciStats ahci_stats;
+    ahci_get_stats(&ahci_stats);
+    print(vga, cursor_x, cursor_y, "AHCI recovery: retries ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, ahci_stats.retries, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, ", resets ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, ahci_stats.resets, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, ", reset failures ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, ahci_stats.reset_failures, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, ", I/O errors ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, ahci_stats.io_errors, COLOR_YELLOW);
     print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
 
     FatDiskInfo info;
