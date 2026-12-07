@@ -1,6 +1,7 @@
 #include "drivers/ata.h"
 #include "arch/cpu.h"
 #include "drivers/block.h"
+#include "drivers/pit.h"
 #include "sched/task.h"
 
 namespace
@@ -19,6 +20,14 @@ const AtaBus ata_buses[2] = {
 
 AtaDriveInfo ata_drives[ATA_MAX_DRIVES];
 bool ata_ready = false;
+const unsigned int ATA_WAIT_TIMEOUT_TICKS = 50;
+const unsigned int ATA_WAIT_SPIN_LIMIT = 4000000U;
+volatile unsigned int ata_reset_generation[2] = { 0, 0 };
+volatile unsigned int ata_retries = 0;
+volatile unsigned int ata_resets = 0;
+volatile unsigned int ata_reset_failures = 0;
+volatile unsigned int ata_io_errors = 0;
+volatile unsigned int ata_injected_failures = 0;
 
 // One lock per channel: drives 0/1 share bus 0, drives 2/3 share bus 1.
 // shortcut: a task killed while preempted inside a transfer dies holding the
@@ -27,7 +36,6 @@ bool ata_ready = false;
 // killable disk I/O paths.
 volatile bool ata_channel_locked[2] = { false, false };
 bool last_transfer_irqs_enabled = false;
-const unsigned int ATA_MAX_RETRIES = 2;
 
 void ata_lock(int bus)
 {
@@ -62,27 +70,75 @@ void ata_delay_400ns(unsigned short ctrl)
     }
 }
 
+bool ata_select(int drive);
+
 // Waits for BSY to clear. Unlike ata_wait(), a latched ERR from an earlier
 // command is ignored; issuing the next command clears it.
 bool ata_wait_idle(unsigned short ctrl)
 {
-    for (unsigned int spin = 0; spin < 4000000U; spin++)
+    unsigned int start = timer_ticks;
+    unsigned int last_tick = start;
+    unsigned int stagnant_spins = 0;
+    bool timed = (read_eflags() & 0x200) != 0;
+    for (unsigned int spin = 0; timed || spin < ATA_WAIT_SPIN_LIMIT; spin++)
     {
         unsigned char status = inb(ctrl);
         if ((status & 0x80) == 0)
         {
-            return status != 0xFF;
+            return status != 0 && status != 0xFF;
+        }
+        if (timed)
+        {
+            unsigned int now = timer_ticks;
+            if ((unsigned int)(now - start) >= ATA_WAIT_TIMEOUT_TICKS)
+            {
+                return false;
+            }
+            if (now == last_tick)
+            {
+                if (++stagnant_spins >= ATA_WAIT_SPIN_LIMIT)
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                last_tick = now;
+                stagnant_spins = 0;
+            }
+            if (scheduler_enabled && (spin & 0x3FFU) == 0x3FFU)
+            {
+                task_yield();
+            }
         }
     }
     return false;
 }
 
-void ata_reset_bus(unsigned short ctrl)
+bool ata_reset_bus(int bus, int drive)
 {
+    unsigned short ctrl = ata_buses[bus].ctrl;
+    unsigned int flags = irq_save();
+    ata_reset_generation[bus] = ata_reset_generation[bus] + 1;
+    ata_resets = ata_resets + 1;
+    irq_restore(flags);
+
     outb(ctrl, 0x04);
-    ata_delay_400ns(ctrl);
+    for (int i = 0; i < 20; i++)
+    {
+        (void)inb(ctrl);
+    }
     outb(ctrl, 0x00);
-    (void)ata_wait_idle(ctrl);
+    ata_delay_400ns(ctrl);
+
+    bool ok = ata_select(drive) && ata_wait_idle(ctrl);
+    if (!ok)
+    {
+        flags = irq_save();
+        ata_reset_failures = ata_reset_failures + 1;
+        irq_restore(flags);
+    }
+    return ok;
 }
 
 // Polls the alternate status register until the drive leaves BSY and reaches
@@ -91,9 +147,37 @@ void ata_reset_bus(unsigned short ctrl)
 // that only tests BSY would report success after a failed command.
 bool ata_wait(unsigned short ctrl, unsigned char want)
 {
-    for (unsigned int spin = 0; spin < 4000000U; spin++)
+    unsigned int start = timer_ticks;
+    unsigned int last_tick = start;
+    unsigned int stagnant_spins = 0;
+    bool timed = (read_eflags() & 0x200) != 0;
+    for (unsigned int spin = 0; timed || spin < ATA_WAIT_SPIN_LIMIT; spin++)
     {
         unsigned char status = inb(ctrl);
+        if (timed)
+        {
+            unsigned int now = timer_ticks;
+            if ((unsigned int)(now - start) >= ATA_WAIT_TIMEOUT_TICKS)
+            {
+                return false;
+            }
+            if (now == last_tick)
+            {
+                if (++stagnant_spins >= ATA_WAIT_SPIN_LIMIT)
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                last_tick = now;
+                stagnant_spins = 0;
+            }
+            if (scheduler_enabled && (spin & 0x3FFU) == 0x3FFU)
+            {
+                task_yield();
+            }
+        }
         if (status & 0x80)
         {
             continue;
@@ -234,54 +318,65 @@ bool ata_transfer(
     bool ok = false;
     for (unsigned int attempt = 0; attempt <= ATA_MAX_RETRIES; attempt++)
     {
-        outb(io + 6, (unsigned char)(0xE0 | ((drive & 1) << 4) |
-                                     ((lba >> 24) & 0x0F)));
-        ata_delay_400ns(ctrl);
-
-        if (ata_wait_idle(ctrl))
+        unsigned int flags = irq_save();
+        bool injected = ata_injected_failures != 0;
+        if (injected)
         {
-            outb(io + 2, count);
-            outb(io + 3, (unsigned char)(lba & 0xFF));
-            outb(io + 4, (unsigned char)((lba >> 8) & 0xFF));
-            outb(io + 5, (unsigned char)((lba >> 16) & 0xFF));
-            outb(io + 7, write ? 0x30 : 0x20);
+            ata_injected_failures = ata_injected_failures - 1;
+        }
+        irq_restore(flags);
 
-            unsigned short* ptr = (unsigned short*)buffer;
-            ok = true;
-            for (unsigned char sector = 0; sector < count; sector++)
+        if (!injected)
+        {
+            outb(io + 6, (unsigned char)(0xE0 | ((drive & 1) << 4) |
+                                         ((lba >> 24) & 0x0F)));
+            ata_delay_400ns(ctrl);
+
+            if (ata_wait_idle(ctrl))
             {
-                if (!ata_wait(ctrl, 0x08))
+                outb(io + 2, count);
+                outb(io + 3, (unsigned char)(lba & 0xFF));
+                outb(io + 4, (unsigned char)((lba >> 8) & 0xFF));
+                outb(io + 5, (unsigned char)((lba >> 16) & 0xFF));
+                outb(io + 7, write ? 0x30 : 0x20);
+
+                unsigned short* ptr = (unsigned short*)buffer;
+                ok = true;
+                for (unsigned char sector = 0; sector < count; sector++)
                 {
-                    ok = false;
-                    break;
+                    if (!ata_wait(ctrl, 0x08))
+                    {
+                        ok = false;
+                        break;
+                    }
+
+                    if (write)
+                    {
+                        outsw(io, ptr, 256);
+                    }
+                    else
+                    {
+                        insw(io, ptr, 256);
+                    }
+
+                    ptr += 256;
+                    ata_delay_400ns(ctrl);
                 }
 
-                if (write)
+                if (ok)
                 {
-                    outsw(io, ptr, 256);
-                }
-                else
-                {
-                    insw(io, ptr, 256);
+                    // Do not let the caller start the next command while busy.
+                    ata_delay_400ns(ctrl);
+                    ok = ata_wait(ctrl, 0);
                 }
 
-                ptr += 256;
-                ata_delay_400ns(ctrl);
-            }
-
-            if (ok)
-            {
-                // Do not let the caller start the next command while busy.
-                ata_delay_400ns(ctrl);
-                ok = ata_wait(ctrl, 0);
-            }
-
-            // FLUSH CACHE makes completed sector writes durable.
-            if (ok && write)
-            {
-                outb(io + 7, 0xE7);
-                ata_delay_400ns(ctrl);
-                ok = ata_wait(ctrl, 0);
+                // FLUSH CACHE makes completed sector writes durable.
+                if (ok && write)
+                {
+                    outb(io + 7, 0xE7);
+                    ata_delay_400ns(ctrl);
+                    ok = ata_wait(ctrl, 0);
+                }
             }
         }
 
@@ -289,7 +384,20 @@ bool ata_transfer(
         {
             break;
         }
-        ata_reset_bus(ctrl);
+        flags = irq_save();
+        ata_retries = ata_retries + 1;
+        irq_restore(flags);
+        if (!ata_reset_bus(bus, drive))
+        {
+            break;
+        }
+    }
+
+    if (!ok)
+    {
+        unsigned int flags = irq_save();
+        ata_io_errors = ata_io_errors + 1;
+        irq_restore(flags);
     }
 
     ata_unlock(bus);
@@ -301,6 +409,36 @@ bool ata_transfer(
 bool ata_last_transfer_irqs_enabled()
 {
     return last_transfer_irqs_enabled;
+}
+
+void ata_get_stats(AtaStats* out)
+{
+    if (out == 0)
+    {
+        return;
+    }
+    unsigned int flags = irq_save();
+    out->retries = ata_retries;
+    out->resets = ata_resets;
+    out->reset_failures = ata_reset_failures;
+    out->io_errors = ata_io_errors;
+    irq_restore(flags);
+}
+
+const volatile unsigned int* ata_get_reset_gen(int drive)
+{
+    if (drive < 0 || drive >= ATA_MAX_DRIVES)
+    {
+        return 0;
+    }
+    return &ata_reset_generation[drive / 2];
+}
+
+void ata_test_fail_next(unsigned int attempts)
+{
+    unsigned int flags = irq_save();
+    ata_injected_failures = attempts;
+    irq_restore(flags);
 }
 
 namespace
@@ -362,6 +500,7 @@ void ata_register_block_devices()
         device.max_request = 255;
         device.read = ata_block_read;
         device.write = ata_block_write;
+        device.reset_gen = &ata_reset_generation[i / 2];
         device.ctx = (void*)(unsigned long)i;
         block_register(&device);
     }

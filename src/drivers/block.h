@@ -20,6 +20,8 @@ struct BlockDevice
         unsigned int count,
         const void* buffer
     );
+    // Shared generation pointer lets sibling devices report channel resets.
+    const volatile unsigned int* reset_gen;
     void* ctx;
 };
 

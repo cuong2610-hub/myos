@@ -407,6 +407,18 @@ static void shell_cmd_disk(
         print(vga, cursor_x, cursor_y, " MiB)\n", COLOR_WHITE);
     }
 
+    AtaStats ata_stats;
+    ata_get_stats(&ata_stats);
+    print(vga, cursor_x, cursor_y, "ATA recovery: retries ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, ata_stats.retries, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, ", resets ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, ata_stats.resets, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, ", reset failures ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, ata_stats.reset_failures, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, ", I/O errors ", COLOR_WHITE);
+    print_number(vga, cursor_x, cursor_y, ata_stats.io_errors, COLOR_YELLOW);
+    print(vga, cursor_x, cursor_y, "\n", COLOR_WHITE);
+
     FatDiskInfo info;
     if (!fat_get_disk_info(&info))
     {

@@ -24,7 +24,7 @@ Task tasks[MAX_TASKS];
 
 // Kernel stacks are statically reserved in the shared, identity-mapped
 // kernel image. User stacks live in each process's private address space.
-static unsigned int kernel_stacks[MAX_TASKS][TASK_STACK_WORDS]
+static unsigned int kernel_stacks[MAX_TASKS - 1][TASK_STACK_WORDS]
     __attribute__((section(".bss")));
 
 int current_task = 0;
@@ -32,9 +32,16 @@ unsigned int next_pid = 1;
 volatile bool scheduler_enabled = false;
 volatile unsigned int worker_counter = 0;
 
+static inline unsigned int* kernel_stack(int index)
+{
+    return kernel_stacks[index - 1];
+}
+
 static inline unsigned int kernel_stack_top(int index)
 {
-    return (unsigned int)(kernel_stacks[index] + TASK_STACK_WORDS);
+    return index == 0
+        ? 0x90000
+        : (unsigned int)(kernel_stack(index) + TASK_STACK_WORDS);
 }
 
 static void copy_task_name(Task& task, const char* name)
@@ -630,7 +637,7 @@ extern "C" void task_bootstrap()
 
 static unsigned int create_kernel_context(int index)
 {
-    unsigned int* frame = kernel_stacks[index] + TASK_STACK_WORDS - 15;
+    unsigned int* frame = kernel_stack(index) + TASK_STACK_WORDS - 15;
     unsigned int* sp = frame;
     *sp++ = 0x10; *sp++ = 0x10; *sp++ = 0x10; *sp++ = 0x10;
     for (int i = 0; i < 8; i++) *sp++ = 0;
@@ -648,7 +655,7 @@ static unsigned int create_user_context(
 {
     // Ring 3 frames append user ESP and SS after EFLAGS. IRETD consumes all
     // 17 words and the TSS supplies this task's kernel_stack_top on entry.
-    unsigned int* frame = kernel_stacks[index] + TASK_STACK_WORDS - 17;
+    unsigned int* frame = kernel_stack(index) + TASK_STACK_WORDS - 17;
     unsigned int* sp = frame;
     *sp++ = 0x23; *sp++ = 0x23; *sp++ = 0x23; *sp++ = 0x23;
     for (int i = 0; i < 8; i++) *sp++ = 0;

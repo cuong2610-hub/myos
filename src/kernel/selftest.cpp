@@ -1714,6 +1714,10 @@ static bool test_fat()
         return false;
     }
 
+    // ATA recovery retries one injected failure, reports channel resets to
+    // both sibling devices, and returns errors after bounded persistent faults.
+    bool ata_recovery_tested = false;
+    bool ata_present = false;
     // ATA keeps its own LBA28 bound and interrupt checks.
     for (int drive = 0; drive < ATA_MAX_DRIVES; drive++)
     {
@@ -1722,6 +1726,7 @@ static bool test_fat()
         {
             continue;
         }
+        ata_present = true;
         if (!ata_read_sectors(drive, 0, 1, probe) ||
             !ata_last_transfer_irqs_enabled() ||
             ata_read_sectors(drive, 0x10000000U, 1, probe) ||
@@ -1729,6 +1734,75 @@ static bool test_fat()
         {
             return false;
         }
+
+        if (!ata_recovery_tested)
+        {
+            const volatile unsigned int* generation = ata_get_reset_gen(drive);
+            if (generation == 0)
+            {
+                return false;
+            }
+
+            bool block_reports_generation = false;
+            for (unsigned int i = 0; i < block_count(); i++)
+            {
+                const BlockDevice* device = block_get(i);
+                if (device != 0 && device->name[0] == 'a' &&
+                    device->name[1] == 't' && device->name[2] == 'a' &&
+                    device->name[3] == (char)('0' + drive))
+                {
+                    block_reports_generation = device->reset_gen == generation;
+                    break;
+                }
+            }
+            if (!block_reports_generation)
+            {
+                return false;
+            }
+
+            for (int sibling = 0; sibling < ATA_MAX_DRIVES; sibling++)
+            {
+                const AtaDriveInfo* sibling_info = ata_get_drive(sibling);
+                if (sibling_info != 0 && sibling_info->present &&
+                    ata_get_reset_gen(sibling) != generation)
+                {
+                    return false;
+                }
+            }
+
+            AtaStats before;
+            AtaStats after;
+            unsigned int generation_before = *generation;
+            ata_get_stats(&before);
+            ata_test_fail_next(1);
+            bool recovered = ata_read_sectors(drive, 0, 1, probe);
+            ata_test_fail_next(0);
+            ata_get_stats(&after);
+            if (!recovered || after.retries != before.retries + 1 ||
+                after.resets != before.resets + 1 ||
+                *generation != generation_before + 1)
+            {
+                return false;
+            }
+
+            before = after;
+            ata_test_fail_next(ATA_MAX_RETRIES + 1);
+            bool persistent_failed = !ata_read_sectors(drive, 0, 1, probe);
+            ata_test_fail_next(0);
+            ata_get_stats(&after);
+            if (!persistent_failed || after.retries <= before.retries ||
+                after.resets <= before.resets ||
+                after.io_errors != before.io_errors + 1)
+            {
+                return false;
+            }
+            ata_recovery_tested = true;
+        }
+    }
+
+    if (ata_present && !ata_recovery_tested)
+    {
+        return false;
     }
 
     const char* path = "/disk/SELFTEST.TXT";
