@@ -10,6 +10,12 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-03-storage-hardening-design.md`
 
+## Source Review Update (2026-12-12)
+
+Verified against the current `main` source. ATA/AHCI bounded polling, retry/reset paths and reset-generation tracking are present; FAT allocation rollback and chain traversal guards are present; GPT primary-header and entry CRC checks are present. This review adds stricter GPT metadata and overlap validation with an in-kernel malformed-image regression test. The planned block cache, multiple FAT mount contexts, VFAT long names, and `fat_fsck` are not implemented. The FAT driver still has one global volume and mounts one partition. QEMU verification for this review: default FAT32/IDE, FAT16/IDE, GPT/IDE, and FAT32/AHCI passed. Task/process lock-owner termination remains an open kernel-lifecycle issue and needs a scheduler-safe deferred termination design before changing it.
+
+Do not mark the plan phases complete from this summary: the plan steps and targeted tests still need to be reconciled individually with the implementation.
+
 ---
 
 ## Global Constraints

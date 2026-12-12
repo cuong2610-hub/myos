@@ -49,14 +49,14 @@ MyOS boots from a custom two-stage 16-bit BIOS bootloader into 32-bit Protected 
   - ATA PIO driver (LBA28) for primary/secondary master and slave, with `IDENTIFY`, LBA bounds checks, 512-byte sector read/write, `FLUSH CACHE` on writes, and a per-channel lock that yields instead of masking interrupts during the transfer.
   - AHCI driver: legacy PCI probe for class `01/06/01`, ABAR mapped at `0xFC000000` with `PCD`, port stop/start, `IDENTIFY DEVICE`, and 48-bit `READ/WRITE DMA EXT` plus `FLUSH CACHE EXT`. DMA buffers live in two PMM pages mapped at `0xFB000000`.
   - Partition layer reads LBA 0 and selects GPT when a protective MBR (`0xEE`) is present, otherwise the four MBR primary entries.
-  - GPT parser validates the `EFI PART` signature, header CRC32, entry-array CRC32, entry size/count and every partition bound; Microsoft Basic Data and EFI System partitions are marked as FAT.
+  - GPT parser validates the primary header signature, revision, reserved field, CRC32, current/backup LBA relationship, usable range, entry-array CRC32 and location, partition bounds, and partition overlap. It reads metadata only; it does not repair partitions or validate the backup header contents. Microsoft Basic Data and EFI System partitions are marked as FAT.
   - MBR primary partition parser (`0x01`/`0x04`/`0x06`/`0x0E` FAT16 and `0x0B`/`0x0C` FAT32 types).
   - Read/write FAT16/FAT32 driver chosen by BPB and cluster count: FAT chain allocation/free, fixed and subdirectory traversal, 8.3 names, file create/truncate/delete, and `mkdir`.
   - Mount validates the BPB, the FAT capacity for the cluster count, and the partition bounds against the device before touching data.
   - `fat_test_fail_write_after()` injects one FAT write failure so the self-test can prove allocation rollback leaves no orphan clusters.
   - The first FAT16/FAT32 partition on any block device (MBR or GPT) is mounted at `/disk`.
   - `tools/mkfat.cpp` builds MBR or GPT images (`fat16`, `fat32`, `gpt`); `make test-gpt` and `make test-ahci` exercise the new paths.
-  - Known limit: FAT arithmetic and ATA remain 32-bit/LBA28; AHCI requires LBA48 and moves one sector per command.
+  - Known limits: FAT arithmetic and ATA remain 32-bit/LBA28; AHCI requires LBA48 and moves one sector per command. FAT mounts only the first usable FAT partition at `/disk`, supports 8.3 names only, and has no volume consistency checker.
 
 ---
 

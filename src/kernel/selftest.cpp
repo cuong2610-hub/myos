@@ -20,6 +20,7 @@
 #include "fs/vfs.h"
 #include "fs/initrd.h"
 #include "fs/fat.h"
+#include "fs/gpt.h"
 #include "fs/elf.h"
 #include "ipc/futex.h"
 #include "ipc/mqueue.h"
@@ -37,6 +38,166 @@ static volatile bool st_service_ready = false;
 static volatile bool st_service_done = false;
 
 static volatile bool st_info_done = false;
+
+static unsigned char st_gpt_image[3][512];
+
+static unsigned int st_gpt_crc(const unsigned char* data, unsigned int size)
+{
+    unsigned int crc = 0xFFFFFFFFU;
+    for (unsigned int i = 0; i < size; i++)
+    {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++)
+        {
+            crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
+        }
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+static void st_gpt_wr32(unsigned char* p, unsigned int value)
+{
+    p[0] = (unsigned char)value;
+    p[1] = (unsigned char)(value >> 8);
+    p[2] = (unsigned char)(value >> 16);
+    p[3] = (unsigned char)(value >> 24);
+}
+
+static void st_gpt_wr64(unsigned char* p, unsigned long long value)
+{
+    st_gpt_wr32(p, (unsigned int)value);
+    st_gpt_wr32(p + 4, (unsigned int)(value >> 32));
+}
+
+static bool st_gpt_read(
+    void* ctx, unsigned long long lba, unsigned int count, void* buffer)
+{
+    (void)ctx;
+    if (buffer == 0 || count == 0 || lba >= 3 || count > 3 - lba)
+    {
+        return false;
+    }
+    unsigned char* dst = (unsigned char*)buffer;
+    for (unsigned int i = 0; i < count * 512; i++)
+    {
+        dst[i] = ((unsigned char*)st_gpt_image)[lba * 512 + i];
+    }
+    return true;
+}
+
+static bool st_gpt_write(
+    void* ctx, unsigned long long lba, unsigned int count, const void* buffer)
+{
+    (void)ctx; (void)lba; (void)count; (void)buffer;
+    return false;
+}
+
+static void st_gpt_seal(unsigned int entry_count)
+{
+    unsigned char* header = st_gpt_image[1];
+    unsigned int entries_bytes = entry_count * 128;
+    st_gpt_wr32(header + 88, st_gpt_crc(st_gpt_image[2], entries_bytes));
+    st_gpt_wr32(header + 16, 0);
+    st_gpt_wr32(header + 16, st_gpt_crc(header, 92));
+}
+
+static void st_gpt_fixture(unsigned int entry_count)
+{
+    for (unsigned int i = 0; i < sizeof(st_gpt_image); i++)
+    {
+        ((unsigned char*)st_gpt_image)[i] = 0;
+    }
+    unsigned char* header = st_gpt_image[1];
+    const unsigned char signature[8] = {'E','F','I',' ','P','A','R','T'};
+    for (int i = 0; i < 8; i++) header[i] = signature[i];
+    st_gpt_wr32(header + 8, 0x00010000U);
+    st_gpt_wr32(header + 12, 92);
+    st_gpt_wr64(header + 24, 1);
+    st_gpt_wr64(header + 32, 5);
+    st_gpt_wr64(header + 40, 4);
+    st_gpt_wr64(header + 48, 4);
+    st_gpt_wr64(header + 72, 2);
+    st_gpt_wr32(header + 80, entry_count);
+    st_gpt_wr32(header + 84, 128);
+    if (entry_count != 0)
+    {
+        unsigned char* entry = st_gpt_image[2];
+        entry[0] = 1;
+        st_gpt_wr64(entry + 32, 4);
+        st_gpt_wr64(entry + 40, 4);
+    }
+    st_gpt_seal(entry_count);
+}
+
+static void st_gpt_protective_mbr(unsigned int start, unsigned int sectors)
+{
+    unsigned char* mbr = st_gpt_image[0];
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    unsigned char* entry = mbr + 446;
+    entry[4] = 0xEE;
+    st_gpt_wr32(entry + 8, start);
+    st_gpt_wr32(entry + 12, sectors);
+}
+
+static bool test_gpt_validation()
+{
+    BlockDevice device = {};
+    device.sectors = 6;
+    device.max_request = 1;
+    device.read = st_gpt_read;
+    device.write = st_gpt_write;
+    Partition output[4] = {};
+
+    st_gpt_fixture(1);
+    st_gpt_protective_mbr(1, 5);
+    bool is_gpt = false;
+    if (partition_scan(&device, output, 4, &is_gpt) != 1 || !is_gpt ||
+        output[0].lba_start != 4 || output[0].sectors != 1)
+    {
+        return false;
+    }
+
+    st_gpt_fixture(1);
+    st_gpt_protective_mbr(2, 4);
+    if (partition_scan(&device, output, 4, &is_gpt) != 0 || !is_gpt)
+    {
+        return false;
+    }
+
+    st_gpt_fixture(1);
+    st_gpt_wr32(st_gpt_image[1] + 8, 0x00020000U);
+    st_gpt_seal(1);
+    if (gpt_parse(&device, output, 4) != 0) return false;
+
+    st_gpt_fixture(1);
+    st_gpt_image[1][40] ^= 1;
+    if (gpt_parse(&device, output, 4) != 0) return false;
+
+    st_gpt_fixture(1);
+    st_gpt_image[2][0] ^= 1;
+    if (gpt_parse(&device, output, 4) != 0) return false;
+
+    st_gpt_fixture(1);
+    st_gpt_wr64(st_gpt_image[2] + 32, 5);
+    st_gpt_wr64(st_gpt_image[2] + 40, 5);
+    st_gpt_seal(1);
+    if (gpt_parse(&device, output, 4) != 0) return false;
+
+    st_gpt_fixture(2);
+    unsigned char* second = st_gpt_image[2] + 128;
+    second[0] = 2;
+    st_gpt_wr64(second + 32, 4);
+    st_gpt_wr64(second + 40, 4);
+    st_gpt_seal(2);
+    if (gpt_parse(&device, output, 4) != 0) return false;
+
+    st_gpt_fixture(1);
+    st_gpt_wr32(st_gpt_image[1] + 80, 0xFFFFFFFFU);
+    st_gpt_wr32(st_gpt_image[1] + 16, 0);
+    st_gpt_wr32(st_gpt_image[1] + 16, st_gpt_crc(st_gpt_image[1], 92));
+    return gpt_parse(&device, output, 4) == 0;
+}
 
 static void st_worker_a()
 {
@@ -2092,13 +2253,15 @@ bool run_selftest_suite(
 
     if (run_fs)
     {
+        bool gpt_ok = test_gpt_validation();
+        st_report(vga, cursor_x, cursor_y, "GPT", gpt_ok);
         bool ustar_ok = test_ustar();
         st_report(vga, cursor_x, cursor_y, "USTAR", ustar_ok);
         bool vfs_ok = test_vfs();
         st_report(vga, cursor_x, cursor_y, "VFS", vfs_ok);
         bool initrd_ok = test_initrd();
         st_report(vga, cursor_x, cursor_y, "INITRD", initrd_ok);
-        all_ok = all_ok && ustar_ok && vfs_ok && initrd_ok;
+        all_ok = all_ok && gpt_ok && ustar_ok && vfs_ok && initrd_ok;
 
         if (fat_is_mounted())
         {

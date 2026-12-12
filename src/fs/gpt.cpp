@@ -7,6 +7,7 @@ const unsigned int GPT_SECTOR_SIZE = 512;
 const unsigned int GPT_HEADER_MIN = 92;
 const unsigned int GPT_ENTRY_SIZE = 128;
 const unsigned int GPT_MAX_ENTRIES = 128;
+const unsigned int GPT_REVISION_1_0 = 0x00010000U;
 
 const unsigned char GPT_BASIC_DATA[16] = {
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
@@ -82,7 +83,7 @@ unsigned int gpt_parse(
     unsigned int max
 )
 {
-    if (device == 0 || out == 0 || max == 0)
+    if (device == 0 || out == 0 || max == 0 || device->sectors < 4)
     {
         return 0;
     }
@@ -101,7 +102,12 @@ unsigned int gpt_parse(
         return 0;
     }
 
+    unsigned int revision = gpt_rd32(sector + 8);
     unsigned int header_size = gpt_rd32(sector + 12);
+    if (revision != GPT_REVISION_1_0 || gpt_rd32(sector + 20) != 0)
+    {
+        return 0;
+    }
     if (header_size < GPT_HEADER_MIN || header_size > GPT_SECTOR_SIZE)
     {
         return 0;
@@ -119,7 +125,13 @@ unsigned int gpt_parse(
         return 0;
     }
 
-    if (gpt_rd64(sector + 24) != 1)
+    unsigned long long current_lba = gpt_rd64(sector + 24);
+    unsigned long long backup_lba = gpt_rd64(sector + 32);
+    unsigned long long first_usable = gpt_rd64(sector + 40);
+    unsigned long long last_usable = gpt_rd64(sector + 48);
+    if (current_lba != 1 || backup_lba != device->sectors - 1 ||
+        backup_lba <= current_lba || first_usable <= current_lba ||
+        first_usable > last_usable || last_usable >= backup_lba)
     {
         return 0;
     }
@@ -136,15 +148,21 @@ unsigned int gpt_parse(
     }
 
     unsigned int entries_bytes = entry_count * GPT_ENTRY_SIZE;
-    unsigned int entries_sectors =
-        (entries_bytes + GPT_SECTOR_SIZE - 1) / GPT_SECTOR_SIZE;
+    unsigned int entries_sectors = entries_bytes / GPT_SECTOR_SIZE;
+    if (entries_bytes % GPT_SECTOR_SIZE != 0)
+    {
+        entries_sectors++;
+    }
 
-    if (entries_lba > device->sectors ||
-        entries_sectors > device->sectors - entries_lba)
+    if (entries_lba < 2 || entries_lba > device->sectors ||
+        entries_sectors > device->sectors - entries_lba ||
+        entries_lba + entries_sectors > first_usable ||
+        entries_lba + entries_sectors > backup_lba)
     {
         return 0;
     }
 
+    Partition parsed[GPT_MAX_ENTRIES];
     unsigned int count = 0;
     unsigned int crc = 0xFFFFFFFFU;
     unsigned int remaining = entries_bytes;
@@ -173,21 +191,29 @@ unsigned int gpt_parse(
             unsigned long long first_lba = gpt_rd64(entry + 32);
             unsigned long long last_lba = gpt_rd64(entry + 40);
 
-            if (first_lba > last_lba || last_lba >= device->sectors)
+            if (first_lba < first_usable || first_lba > last_lba ||
+                last_lba > last_usable)
             {
                 return 0;
             }
 
-            if (count < max)
+            for (unsigned int previous = 0; previous < count; previous++)
             {
-                out[count].lba_start = first_lba;
-                out[count].sectors = last_lba - first_lba + 1;
-                out[count].type = 0xEE;
-                out[count].is_fat =
-                    guid_is(entry, GPT_BASIC_DATA) ||
-                    guid_is(entry, GPT_EFI_SYSTEM);
-                count++;
+                unsigned long long prev_end = parsed[previous].lba_start +
+                    parsed[previous].sectors - 1;
+                if (first_lba <= prev_end &&
+                    parsed[previous].lba_start <= last_lba)
+                {
+                    return 0;
+                }
             }
+            parsed[count].lba_start = first_lba;
+            parsed[count].sectors = last_lba - first_lba + 1;
+            parsed[count].type = 0xEE;
+            parsed[count].is_fat =
+                guid_is(entry, GPT_BASIC_DATA) ||
+                guid_is(entry, GPT_EFI_SYSTEM);
+            count++;
         }
 
         remaining -= take;
@@ -198,5 +224,10 @@ unsigned int gpt_parse(
         return 0;
     }
 
-    return count;
+    unsigned int copied = count < max ? count : max;
+    for (unsigned int i = 0; i < copied; i++)
+    {
+        out[i] = parsed[i];
+    }
+    return copied;
 }

@@ -32,11 +32,30 @@ unsigned int partition_scan(
     for (int i = 0; i < MBR_MAX_PARTITIONS; i++)
     {
         const unsigned char* raw = sector + 446 + i * 16;
-        if (raw[4] == 0xEE &&
-            (raw[12] | raw[13] | raw[14] | raw[15]) != 0)
+        if (raw[4] == 0xEE)
         {
             protective = true;
-            break;
+            unsigned int start = (unsigned int)raw[8] |
+                ((unsigned int)raw[9] << 8) |
+                ((unsigned int)raw[10] << 16) |
+                ((unsigned int)raw[11] << 24);
+            unsigned int sectors = (unsigned int)raw[12] |
+                ((unsigned int)raw[13] << 8) |
+                ((unsigned int)raw[14] << 16) |
+                ((unsigned int)raw[15] << 24);
+            unsigned long long expected = device->sectors - 1;
+            if (expected > 0xFFFFFFFFULL)
+            {
+                expected = 0xFFFFFFFFULL;
+            }
+            if (start != 1 || sectors != (unsigned int)expected)
+            {
+                if (is_gpt != 0)
+                {
+                    *is_gpt = true;
+                }
+                return 0;
+            }
         }
     }
 
